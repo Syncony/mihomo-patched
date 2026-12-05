@@ -1,0 +1,1421 @@
+From d0acc86df8b84588dfafa2c6058e8feac02e0fd3 Mon Sep 17 00:00:00 2001
+From: ci <ci@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 13:40:01 +0800
+Subject: [PATCH] feat(outbound): preconnect keeps TCP conns to the proxy
+ server warm
+
+Add a preconnect: N option to every proxy (capped at 32). While the
+proxy carries real traffic, its dialer keeps N connected TCP conns to
+the proxy server, so a new connection skips the TCP handshake.
+
+The pool pins to the outbound's configured server host:port (disabling
+itself for multi-target outbounds whose Base.Addr is not a host:port,
+such as Tailscale). Delay tests (URLTest) mark their context with
+C.WithHealthCheck: they neither start nor extend the pool, but reuse a
+pooled conn when the proxy's pool is already active.
+
+Pool maintenance probes sockets outside the pool mutex using
+non-blocking syscalls on both Unix (MSG_PEEK via SyscallConn.Control)
+and Windows (WSAPoll + MSG_PEEK via SyscallConn.Control), adding zero
+read-deadline latency while preserving server-first bytes (such as SSH
+banners) and the raw *net.TCPConn.
+
+Consumption wakes background refill before probing, tcp/tcp4/tcp6 dials
+are pooled per network, idle lifetimes are relaxed for multiplexed
+protocols, dial errors back off exponentially (2s to 15s), learned idle
+lifetimes recover faster, and both idle stop and proxy Close() cancel
+in-flight dials and drain the pool immediately.
+---
+ adapter/adapter.go                   |   3 +-
+ adapter/outbound/base.go             |  23 +-
+ adapter/outbound/warm.go             | 541 +++++++++++++++++++++++++++
+ adapter/outbound/warm_probe_other.go |  94 +++++
+ adapter/outbound/warm_probe_unix.go  |  43 +++
+ adapter/outbound/warm_test.go        | 570 +++++++++++++++++++++++++++
+ constant/healthcheck.go              |  16 +
+ 7 files changed, 1288 insertions(+), 2 deletions(-)
+ create mode 100644 adapter/outbound/warm.go
+ create mode 100644 adapter/outbound/warm_probe_other.go
+ create mode 100644 adapter/outbound/warm_probe_unix.go
+ create mode 100644 adapter/outbound/warm_test.go
+ create mode 100644 constant/healthcheck.go
+
+diff --git a/adapter/adapter.go b/adapter/adapter.go
+index 422232b..f2ac89b 100644
+--- a/adapter/adapter.go
++++ b/adapter/adapter.go
+@@ -207,7 +207,8 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
+ 	}
+ 
+ 	start := time.Now()
+-	instance, err := p.DialContext(ctx, &addr)
++	// Marked so that a delay test does not keep preconnected conns warm.
++	instance, err := p.DialContext(C.WithHealthCheck(ctx), &addr)
+ 	if err != nil {
+ 		return
+ 	}
+diff --git a/adapter/outbound/base.go b/adapter/outbound/base.go
+index d6942ba..e0954e6 100644
+--- a/adapter/outbound/base.go
++++ b/adapter/outbound/base.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"encoding/json"
+ 	"fmt"
++	"io"
+ 	"net"
+ 	"runtime"
+ 	"sync"
+@@ -186,7 +187,20 @@ func (b *Base) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
+ 	return nil
+ }
+ 
++func (b *Base) closeDialer() {
++	if c, ok := b.dialer.(io.Closer); ok {
++		_ = c.Close()
++	}
++}
++
++func (b *Base) bindWarmDialer() {
++	if w, ok := b.dialer.(*warmDialer); ok {
++		w.bindAddr(b.addr)
++	}
++}
++
+ func (b *Base) Close() error {
++	b.closeDialer()
+ 	return nil
+ }
+ 
+@@ -197,6 +211,7 @@ type BasicOption struct {
+ 	RoutingMark int         `proxy:"routing-mark,omitempty"`
+ 	IPVersion   C.DNSPrefer `proxy:"ip-version,omitempty"`
+ 	DialerProxy string      `proxy:"dialer-proxy,omitempty"` // don't apply this option into groups, but can set a group name in a proxy
++	Preconnect  int         `proxy:"preconnect,omitempty"`   // number of connected TCP conns kept ready while the proxy carries traffic
+ 
+ 	//
+ 	// The following parameters are used internally, assign value by the structure decoder are disallowed
+@@ -215,7 +230,7 @@ func (b *BasicOption) NewDialer(opts []dialer.Option) C.Dialer {
+ 			cDialer = dialer.NewDialer(opts...)
+ 		}
+ 	}
+-	return cDialer
++	return newWarmDialer(cDialer, b)
+ }
+ 
+ func (b *BasicOption) NewTunnel() C.Tunnel {
+@@ -403,11 +418,17 @@ func (p *autoCloseProxyAdapter) Close() error {
+ 		log.Debugln("Closing outdated proxy [%s]", p.Name())
+ 		runtime.SetFinalizer(p, nil)
+ 		p.closeErr = p.ProxyAdapter.Close()
++		if b, ok := p.ProxyAdapter.(interface{ closeDialer() }); ok {
++			b.closeDialer()
++		}
+ 	})
+ 	return p.closeErr
+ }
+ 
+ func NewAutoCloseProxyAdapter(adapter ProxyAdapter) ProxyAdapter {
++	if b, ok := adapter.(interface{ bindWarmDialer() }); ok {
++		b.bindWarmDialer()
++	}
+ 	proxy := &autoCloseProxyAdapter{
+ 		ProxyAdapter: adapter,
+ 	}
+diff --git a/adapter/outbound/warm.go b/adapter/outbound/warm.go
+new file mode 100644
+index 0000000..e6fda89
+--- /dev/null
++++ b/adapter/outbound/warm.go
+@@ -0,0 +1,541 @@
++package outbound
++
++import (
++	"context"
++	"net"
++	"sync"
++	"time"
++
++	C "github.com/metacubex/mihomo/constant"
++)
++
++const (
++	warmMaxSize    = 32
++	warmMaxAge     = 45 * time.Second // pooled conns older than this are closed and replaced
++	warmRefillTick = 200 * time.Millisecond
++	warmErrBackoff = 2 * time.Second
++	warmMaxBackoff = 15 * time.Second
++	// A pooled conn the server closed sooner than this is taken as a network blip,
++	// not as the server's idle limit.
++	warmMinLifetime = time.Second
++	// The pool stops refilling and drops its conns after this long without a dial
++	// from real traffic.
++	warmIdleStop = 90 * time.Second
++)
++
++func isTCPNetwork(network string) bool {
++	return network == "tcp" || network == "tcp4" || network == "tcp6"
++}
++
++// warmDialer keeps up to size connected TCP conns to the proxy server while the
++// proxy carries real traffic, so a new connection skips the TCP handshake.
++// Dials to other addresses and packet dials pass through; delay tests reuse
++// active pools without starting or extending them.
++type warmDialer struct {
++	C.Dialer
++	size int
++
++	ctx    context.Context
++	cancel context.CancelFunc
++	notify chan struct{}
++
++	mu         sync.Mutex
++	closed     bool
++	disabled   bool
++	addr       string
++	network    string
++	conns      []warmEntry
++	gen        uint64
++	filling    bool
++	fillCancel context.CancelFunc
++	inflight   int
++	errStreak  int
++	errUntil   time.Time
++	lastUse    time.Time
++	lifetime   time.Duration // shortest time the server was seen to keep an idle conn; 0 until seen
++}
++
++type warmEntry struct {
++	conn      net.Conn
++	tcp       *net.TCPConn // non-nil for a local TCP socket that can be probed
++	at        time.Time
++	checkedAt time.Time
++}
++
++// newWarmDialer wraps d unless preconnect is off. A TCP Fast Open dial connects on
++// its first write, so a pooled one would not be connected.
++func newWarmDialer(d C.Dialer, option *BasicOption) C.Dialer {
++	if option.Preconnect <= 0 || option.TFO {
++		return d
++	}
++	size := option.Preconnect
++	if size > warmMaxSize {
++		size = warmMaxSize
++	}
++	ctx, cancel := context.WithCancel(context.Background())
++	return &warmDialer{
++		Dialer: d,
++		size:   size,
++		ctx:    ctx,
++		cancel: cancel,
++		notify: make(chan struct{}, 1),
++	}
++}
++
++// bindAddr pins the pool to the outbound's configured server host:port.
++// Multi-target outbounds whose Base.Addr is not a host:port (e.g. Tailscale)
++// disable preconnect instead of pinning an arbitrary first dial target.
++func (w *warmDialer) bindAddr(addr string) {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	host, port, err := net.SplitHostPort(addr)
++	if err != nil || host == "" || port == "" {
++		w.disabled = true
++		return
++	}
++	w.addr = addr
++}
++
++func (w *warmDialer) wake() {
++	select {
++	case w.notify <- struct{}{}:
++	default:
++	}
++}
++
++func (w *warmDialer) clearBackoff() {
++	w.mu.Lock()
++	needWake := w.filling && (w.errStreak > 0 || !w.errUntil.IsZero())
++	if needWake {
++		w.errStreak = 0
++		w.errUntil = time.Time{}
++	}
++	w.mu.Unlock()
++	if needWake {
++		w.wake()
++	}
++}
++
++// Close stops background refilling, cancels in-flight preconnect dials, and closes
++// all pooled connections.
++func (w *warmDialer) Close() error {
++	w.mu.Lock()
++	if w.closed {
++		w.mu.Unlock()
++		return nil
++	}
++	w.closed = true
++	w.gen++
++	w.filling = false
++	w.fillCancel = nil
++	w.inflight = 0
++	w.network = ""
++	conns := w.conns
++	w.conns = nil
++	w.mu.Unlock()
++
++	w.cancel()
++	w.wake()
++	for _, e := range conns {
++		_ = e.conn.Close()
++	}
++	return nil
++}
++
++func (w *warmDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
++	if !isTCPNetwork(network) {
++		return w.Dialer.DialContext(ctx, network, address)
++	}
++	hc := C.IsHealthCheck(ctx)
++	w.mu.Lock()
++	if w.closed || w.disabled {
++		w.mu.Unlock()
++		return w.Dialer.DialContext(ctx, network, address)
++	}
++	if hc {
++		if !w.filling || w.addr == "" || address != w.addr || w.network != network {
++			w.mu.Unlock()
++			return w.Dialer.DialContext(ctx, network, address)
++		}
++	} else {
++		if w.addr == "" {
++			w.addr = address
++		}
++		if w.network == "" {
++			w.network = network
++		}
++		if address != w.addr || network != w.network {
++			w.mu.Unlock()
++			return w.Dialer.DialContext(ctx, network, address)
++		}
++		w.lastUse = time.Now()
++		if !w.filling {
++			fillCtx, fillCancel := context.WithCancel(w.ctx)
++			w.gen++
++			gen := w.gen
++			w.filling = true
++			w.fillCancel = fillCancel
++			w.inflight = 0
++			go w.fill(fillCtx, gen)
++		}
++	}
++	w.mu.Unlock()
++
++	if c := w.take(network); c != nil {
++		return c, nil
++	}
++	c, err := w.Dialer.DialContext(ctx, network, address)
++	if err == nil && !hc {
++		w.clearBackoff()
++	}
++	return c, err
++}
++
++// take pops a live pooled conn, newest first, probing outside w.mu so callers
++// never block each other on socket I/O.
++func (w *warmDialer) take(network string) net.Conn {
++	for {
++		now := time.Now()
++		var (
++			cand    warmEntry
++			found   bool
++			expired []net.Conn
++		)
++		w.mu.Lock()
++		if w.network != network {
++			w.mu.Unlock()
++			return nil
++		}
++		for n := len(w.conns); n > 0; n = len(w.conns) {
++			e := w.conns[n-1]
++			w.conns[n-1] = warmEntry{}
++			w.conns = w.conns[:n-1]
++			if w.agedOutLocked(&e, now) {
++				expired = append(expired, e.conn)
++				continue
++			}
++			cand = e
++			found = true
++			break
++		}
++		if len(expired) > 0 {
++			w.recoverLifetimeLocked()
++		}
++		w.mu.Unlock()
++
++		for _, c := range expired {
++			_ = c.Close()
++		}
++		if !found {
++			if len(expired) > 0 {
++				w.wake()
++			}
++			return nil
++		}
++		w.wake()
++
++		if !probeWarmEntry(&cand) {
++			_ = cand.conn.Close()
++			w.recordDead(now.Sub(cand.at))
++			continue
++		}
++		return cand.conn
++	}
++}
++
++func (w *warmDialer) fill(fillCtx context.Context, gen uint64) {
++	ticker := time.NewTicker(warmRefillTick)
++	defer ticker.Stop()
++
++	probe := false
++	for {
++		if !w.maintainOnce(fillCtx, gen, probe) {
++			return
++		}
++		select {
++		case <-fillCtx.Done():
++			w.drainAndStop(gen)
++			return
++		case <-w.notify:
++			probe = false
++		case <-ticker.C:
++			probe = true
++		}
++	}
++}
++
++func (w *warmDialer) drainAndStop(gen uint64) {
++	w.mu.Lock()
++	if w.gen != gen {
++		w.mu.Unlock()
++		return
++	}
++	conns := w.conns
++	w.conns = nil
++	w.filling = false
++	cancel := w.fillCancel
++	w.fillCancel = nil
++	w.inflight = 0
++	w.network = ""
++	w.mu.Unlock()
++	if cancel != nil {
++		cancel()
++	}
++	for _, e := range conns {
++		_ = e.conn.Close()
++	}
++}
++
++func (w *warmDialer) refill(fillCtx context.Context, gen uint64) bool {
++	now := time.Now()
++	w.mu.Lock()
++	if w.closed || !w.filling || w.gen != gen || fillCtx.Err() != nil {
++		w.mu.Unlock()
++		return false
++	}
++	need := 0
++	if now.After(w.errUntil) {
++		need = w.size - len(w.conns) - w.inflight
++	}
++	if need > 0 {
++		w.inflight += need
++	}
++	network := w.network
++	addr := w.addr
++	w.mu.Unlock()
++
++	for i := 0; i < need; i++ {
++		go w.prepareOne(fillCtx, gen, network, addr)
++	}
++	return true
++}
++
++// maintainOnce evicts aged conns, launches replacement dials immediately, and
++// (when probe is true) probes pooled conns outside w.mu. Returns false when
++// the pool has stopped.
++func (w *warmDialer) maintainOnce(fillCtx context.Context, gen uint64, probe bool) bool {
++	now := time.Now()
++	var expired []net.Conn
++
++	w.mu.Lock()
++	if w.gen != gen {
++		w.mu.Unlock()
++		return false
++	}
++	if w.closed || fillCtx.Err() != nil || now.Sub(w.lastUse) > warmIdleStop {
++		conns := w.conns
++		w.conns = nil
++		w.filling = false
++		cancel := w.fillCancel
++		w.fillCancel = nil
++		w.inflight = 0
++		w.network = ""
++		w.mu.Unlock()
++		if cancel != nil {
++			cancel()
++		}
++		for _, e := range conns {
++			_ = e.conn.Close()
++		}
++		return false
++	}
++
++	kept := w.conns[:0]
++	for i := range w.conns {
++		e := w.conns[i]
++		if w.agedOutLocked(&e, now) {
++			expired = append(expired, e.conn)
++		} else {
++			kept = append(kept, e)
++		}
++	}
++	for i := len(kept); i < len(w.conns); i++ {
++		w.conns[i] = warmEntry{}
++	}
++	w.conns = kept
++	if len(expired) > 0 {
++		w.recoverLifetimeLocked()
++	}
++	maxChecks := len(w.conns)
++	w.mu.Unlock()
++
++	for _, c := range expired {
++		_ = c.Close()
++	}
++
++	if !w.refill(fillCtx, gen) {
++		return false
++	}
++	if !probe || maxChecks == 0 {
++		return true
++	}
++
++	// Probe due entries one at a time outside w.mu so remaining pooled conns stay
++	// available to concurrent dials and socket syscalls never block the lock.
++	evicted := false
++	for i := 0; i < maxChecks; i++ {
++		if fillCtx.Err() != nil {
++			w.drainAndStop(gen)
++			return false
++		}
++		now = time.Now()
++		var (
++			cand  warmEntry
++			found bool
++		)
++		w.mu.Lock()
++		if w.gen != gen {
++			w.mu.Unlock()
++			return false
++		}
++		for idx := range w.conns {
++			e := w.conns[idx]
++			if e.tcp != nil && now.Sub(e.checkedAt) >= warmRefillTick/2 {
++				cand = e
++				copy(w.conns[idx:], w.conns[idx+1:])
++				w.conns[len(w.conns)-1] = warmEntry{}
++				w.conns = w.conns[:len(w.conns)-1]
++				found = true
++				break
++			}
++		}
++		w.mu.Unlock()
++		if !found {
++			break
++		}
++
++		if probeWarmEntry(&cand) {
++			cand.checkedAt = time.Now()
++			var overflow net.Conn
++			w.mu.Lock()
++			if w.closed || !w.filling || w.gen != gen || fillCtx.Err() != nil || len(w.conns) >= w.size {
++				overflow = cand.conn
++			} else {
++				w.conns = append(w.conns, cand)
++			}
++			w.mu.Unlock()
++			if overflow != nil {
++				_ = overflow.Close()
++			}
++		} else {
++			evicted = true
++			_ = cand.conn.Close()
++			w.recordDead(now.Sub(cand.at))
++		}
++	}
++
++	if evicted {
++		return w.refill(fillCtx, gen)
++	}
++	return true
++}
++
++func (w *warmDialer) prepareOne(fillCtx context.Context, gen uint64, network, addr string) {
++	ctx, cancel := context.WithTimeout(fillCtx, C.DefaultTCPTimeout)
++	c, err := w.Dialer.DialContext(ctx, network, addr)
++	cancel()
++
++	now := time.Now()
++	var drop net.Conn
++	w.mu.Lock()
++	if w.gen != gen {
++		w.mu.Unlock()
++		if err == nil && c != nil {
++			_ = c.Close()
++		}
++		return
++	}
++	if w.inflight > 0 {
++		w.inflight--
++	}
++	if err != nil {
++		if !w.closed && fillCtx.Err() == nil {
++			w.errStreak++
++			shift := w.errStreak - 1
++			if shift > 3 {
++				shift = 3
++			}
++			backoff := warmErrBackoff << shift
++			if backoff > warmMaxBackoff {
++				backoff = warmMaxBackoff
++			}
++			w.errUntil = now.Add(backoff)
++		}
++		w.mu.Unlock()
++		return
++	}
++	w.errStreak = 0
++	w.errUntil = time.Time{}
++	if w.closed || !w.filling || fillCtx.Err() != nil || network != w.network || len(w.conns) >= w.size {
++		drop = c
++	} else {
++		w.conns = append(w.conns, warmEntry{
++			conn:      c,
++			tcp:       extractLocalTCPConn(c),
++			at:        now,
++			checkedAt: now,
++		})
++	}
++	w.mu.Unlock()
++	if drop != nil {
++		_ = drop.Close()
++	}
++}
++
++// maxAgeLocked recycles conns at 80% of the learned server idle limit, never later
++// than warmMaxAge.
++func (w *warmDialer) maxAgeLocked() time.Duration {
++	if w.lifetime == 0 || w.lifetime*4/5 > warmMaxAge {
++		return warmMaxAge
++	}
++	return w.lifetime * 4 / 5
++}
++
++func (w *warmDialer) agedOutLocked(e *warmEntry, now time.Time) bool {
++	return now.Sub(e.at) > w.maxAgeLocked()
++}
++
++func (w *warmDialer) recoverLifetimeLocked() {
++	if w.lifetime > 0 {
++		// Survived to the limit: let the estimate recover if the shortest sample was a fluke.
++		w.lifetime += w.lifetime / 4
++		if w.lifetime*4/5 >= warmMaxAge {
++			w.lifetime = 0 // no longer binding
++		}
++	}
++}
++
++func (w *warmDialer) recordDead(age time.Duration) {
++	if age < warmMinLifetime {
++		return
++	}
++	w.mu.Lock()
++	if w.lifetime == 0 || age < w.lifetime {
++		w.lifetime = age
++	}
++	w.mu.Unlock()
++}
++
++type upstreamConn interface {
++	Upstream() any
++}
++
++// extractLocalTCPConn returns the underlying *net.TCPConn when c is a local TCP
++// socket (possibly wrapped). Conns from a dialer-proxy stop at C.Conn because
++// they may parse their own response lazily.
++func extractLocalTCPConn(c net.Conn) *net.TCPConn {
++	for c != nil {
++		switch v := c.(type) {
++		case *net.TCPConn:
++			return v
++		case C.Conn:
++			return nil
++		}
++		u, ok := c.(upstreamConn)
++		if !ok {
++			return nil
++		}
++		c, _ = u.Upstream().(net.Conn)
++	}
++	return nil
++}
+diff --git a/adapter/outbound/warm_probe_other.go b/adapter/outbound/warm_probe_other.go
+new file mode 100644
+index 0000000..3c723a6
+--- /dev/null
++++ b/adapter/outbound/warm_probe_other.go
+@@ -0,0 +1,94 @@
++//go:build windows
++
++package outbound
++
++import (
++	"syscall"
++	"unsafe"
++)
++
++var (
++	modws2_32   = syscall.NewLazyDLL("ws2_32.dll")
++	procWSAPoll = modws2_32.NewProc("WSAPoll")
++)
++
++const (
++	pollRdNorm     = 0x0100
++	pollErr        = 0x0001
++	pollHup        = 0x0002
++	pollNval       = 0x0004
++	wsaMsgPeek     = 0x2
++	wsaEIntr       = syscall.Errno(10004)
++	wsaEWouldBlock = syscall.Errno(10035)
++	wsaEMsgSize    = syscall.Errno(10040)
++)
++
++type wsaPollFD struct {
++	fd      syscall.Handle
++	events  int16
++	revents int16
++}
++
++// probeWarmEntry checks whether a local TCP socket is still open using a
++// non-blocking WSAPoll(timeout=0) followed by MSG_PEEK only when readable.
++// Server-first bytes (e.g. SSH banners) stay in the kernel receive buffer
++// unread, so the original *net.TCPConn is preserved with zero deadline latency.
++func probeWarmEntry(e *warmEntry) bool {
++	if e.tcp == nil {
++		return true
++	}
++	rc, err := e.tcp.SyscallConn()
++	if err != nil {
++		return false
++	}
++	alive := true
++	ctrlErr := rc.Control(func(fd uintptr) {
++		pfd := wsaPollFD{
++			fd:     syscall.Handle(fd),
++			events: pollRdNorm,
++		}
++		r, _, _ := procWSAPoll.Call(uintptr(unsafe.Pointer(&pfd)), 1, 0)
++		n := int32(r)
++		if n < 0 {
++			alive = false
++			return
++		}
++		if n == 0 {
++			alive = true
++			return
++		}
++		if pfd.revents&(pollErr|pollHup|pollNval) != 0 {
++			alive = false
++			return
++		}
++		if pfd.revents&pollRdNorm != 0 {
++			var b [1]byte
++			buf := syscall.WSABuf{Len: 1, Buf: &b[0]}
++			for {
++				var recvd uint32
++				var flags uint32 = wsaMsgPeek
++				err := syscall.WSARecv(syscall.Handle(fd), &buf, 1, &recvd, &flags, nil, nil)
++				if err == nil {
++					alive = recvd > 0
++					return
++				}
++				if errno, ok := err.(syscall.Errno); ok {
++					if errno == wsaEIntr {
++						continue
++					}
++					if errno == wsaEWouldBlock || errno == wsaEMsgSize {
++						alive = true
++						return
++					}
++				}
++				alive = false
++				return
++			}
++		}
++		alive = true
++	})
++	if ctrlErr != nil {
++		return false
++	}
++	return alive
++}
+diff --git a/adapter/outbound/warm_probe_unix.go b/adapter/outbound/warm_probe_unix.go
+new file mode 100644
+index 0000000..64f8b85
+--- /dev/null
++++ b/adapter/outbound/warm_probe_unix.go
+@@ -0,0 +1,43 @@
++//go:build !windows
++
++package outbound
++
++import "golang.org/x/sys/unix"
++
++// probeWarmEntry checks whether a local TCP socket is still open using a
++// non-blocking MSG_PEEK syscall. Server-first bytes (e.g. SSH banners) stay in
++// the kernel receive buffer unread, so the original *net.TCPConn is preserved.
++func probeWarmEntry(e *warmEntry) bool {
++	if e.tcp == nil {
++		return true
++	}
++	rc, err := e.tcp.SyscallConn()
++	if err != nil {
++		return false
++	}
++	alive := true
++	ctrlErr := rc.Control(func(fd uintptr) {
++		var buf [1]byte
++		for {
++			n, _, errno := unix.Recvfrom(int(fd), buf[:], unix.MSG_PEEK|unix.MSG_DONTWAIT)
++			if errno == unix.EINTR {
++				continue
++			}
++			if errno == unix.EAGAIN || errno == unix.EWOULDBLOCK {
++				alive = true
++				return
++			}
++			if errno != nil {
++				alive = false
++				return
++			}
++			// n == 0 means peer sent FIN (EOF); n > 0 means peer sent data and is open.
++			alive = n > 0
++			return
++		}
++	})
++	if ctrlErr != nil {
++		return false
++	}
++	return alive
++}
+diff --git a/adapter/outbound/warm_test.go b/adapter/outbound/warm_test.go
+new file mode 100644
+index 0000000..ac46950
+--- /dev/null
++++ b/adapter/outbound/warm_test.go
+@@ -0,0 +1,570 @@
++package outbound
++
++import (
++	"context"
++	"errors"
++	"io"
++	"net"
++	"net/netip"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	C "github.com/metacubex/mihomo/constant"
++)
++
++type stubDialer struct {
++	dialFn func(ctx context.Context, network, address string) (net.Conn, error)
++	dials  atomic.Int32
++}
++
++func (s *stubDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
++	s.dials.Add(1)
++	if s.dialFn != nil {
++		return s.dialFn(ctx, network, address)
++	}
++	var d net.Dialer
++	return d.DialContext(ctx, network, address)
++}
++
++func (s *stubDialer) ListenPacket(ctx context.Context, network, address string, rAddrPort netip.AddrPort) (net.PacketConn, error) {
++	return nil, errors.New("not implemented")
++}
++
++func startTestTCPServer(t *testing.T, onConn func(net.Conn)) string {
++	t.Helper()
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = ln.Close() })
++	go func() {
++		for {
++			c, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			go onConn(c)
++		}
++	}()
++	return ln.Addr().String()
++}
++
++func TestNewWarmDialerConfig(t *testing.T) {
++	base := &stubDialer{}
++	if got := newWarmDialer(base, &BasicOption{Preconnect: 0}); got != base {
++		t.Fatal("expected passthrough when preconnect <= 0")
++	}
++	if got := newWarmDialer(base, &BasicOption{Preconnect: 2, TFO: true}); got != base {
++		t.Fatal("expected passthrough when tfo is enabled")
++	}
++	w, ok := newWarmDialer(base, &BasicOption{Preconnect: 999}).(*warmDialer)
++	if !ok {
++		t.Fatal("expected *warmDialer")
++	}
++	defer w.Close()
++	if w.size != warmMaxSize {
++		t.Fatalf("size = %d, want capped at %d", w.size, warmMaxSize)
++	}
++}
++
++func TestWarmDialerBindAddrDisablesNonHostPort(t *testing.T) {
++	addr := startTestTCPServer(t, func(c net.Conn) {
++		defer c.Close()
++		_, _ = io.Copy(io.Discard, c)
++	})
++	base := &stubDialer{}
++	w := newWarmDialer(base, &BasicOption{Preconnect: 2}).(*warmDialer)
++	defer w.Close()
++	w.bindAddr("tailscale")
++
++	c, err := w.DialContext(context.Background(), "tcp", addr)
++	if err != nil {
++		t.Fatal(err)
++	}
++	_ = c.Close()
++
++	time.Sleep(100 * time.Millisecond)
++	if got := base.dials.Load(); got != 1 {
++		t.Fatalf("dials = %d, want 1 (pool must stay disabled for non-host:port addr)", got)
++	}
++}
++
++func TestWarmDialerPreconnectHitAndHealthCheckBypass(t *testing.T) {
++	addr := startTestTCPServer(t, func(c net.Conn) {
++		defer c.Close()
++		_, _ = io.Copy(c, c)
++	})
++	base := &stubDialer{}
++	w := newWarmDialer(base, &BasicOption{Preconnect: 2}).(*warmDialer)
++	defer w.Close()
++
++	// Health check on an inactive pool must not start the pool.
++	hcConn, err := w.DialContext(C.WithHealthCheck(context.Background()), "tcp", addr)
++	if err != nil {
++		t.Fatal(err)
++	}
++	_ = hcConn.Close()
++	time.Sleep(100 * time.Millisecond)
++	if got := base.dials.Load(); got != 1 {
++		t.Fatalf("dials after health check = %d, want 1", got)
++	}
++
++	// First real dial starts the pool and warms 2 connections.
++	c1, err := w.DialContext(context.Background(), "tcp", addr)
++	if err != nil {
++		t.Fatal(err)
++	}
++	_ = c1.Close()
++
++	deadline := time.Now().Add(2 * time.Second)
++	for {
++		w.mu.Lock()
++		n := len(w.conns)
++		w.mu.Unlock()
++		if n == 2 {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("timed out waiting for pool to fill, have %d", n)
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++
++	w.mu.Lock()
++	lastUseBefore := w.lastUse
++	w.errUntil = time.Now().Add(time.Minute) // pause refill to assert pool consumption
++	w.mu.Unlock()
++	dialsBefore := base.dials.Load()
++	// Second health check reuses an active pooled conn without extending lastUse.
++	hc2, err := w.DialContext(C.WithHealthCheck(context.Background()), "tcp", addr)
++	if err != nil {
++		t.Fatal(err)
++	}
++	_ = hc2.Close()
++	if got := base.dials.Load(); got != dialsBefore {
++		t.Fatalf("dials after active health check = %d, want %d (should reuse pool)", got, dialsBefore)
++	}
++	w.mu.Lock()
++	lastUseAfter := w.lastUse
++	w.errUntil = time.Time{}
++	w.mu.Unlock()
++	if !lastUseAfter.Equal(lastUseBefore) {
++		t.Fatalf("health check extended lastUse: before=%v after=%v", lastUseBefore, lastUseAfter)
++	}
++
++	// Next real dial should reuse a pooled connection and echo cleanly.
++	c2, err := w.DialContext(context.Background(), "tcp", addr)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer c2.Close()
++	if _, err := c2.Write([]byte("ping")); err != nil {
++		t.Fatal(err)
++	}
++	buf := make([]byte, 4)
++	if _, err := io.ReadFull(c2, buf); err != nil {
++		t.Fatal(err)
++	}
++	if string(buf) != "ping" {
++		t.Fatalf("echo = %q, want ping", buf)
++	}
++}
++
++func TestWarmDialerPreservesServerBanner(t *testing.T) {
++	const banner = "SSH-2.0-test-banner\r\n"
++	addr := startTestTCPServer(t, func(c net.Conn) {
++		defer c.Close()
++		_, _ = c.Write([]byte(banner))
++		_, _ = io.Copy(io.Discard, c)
++	})
++	base := &stubDialer{}
++	w := newWarmDialer(base, &BasicOption{Preconnect: 1}).(*warmDialer)
++	defer w.Close()
++
++	// Kick off pool.
++	c1, err := w.DialContext(context.Background(), "tcp", addr)
++	if err != nil {
++		t.Fatal(err)
++	}
++	_ = c1.Close()
++
++	// Wait for warm conn to sit through at least one probe cycle.
++	time.Sleep(350 * time.Millisecond)
++
++	c2, err := w.DialContext(context.Background(), "tcp", addr)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer c2.Close()
++	got := make([]byte, len(banner))
++	if _, err := io.ReadFull(c2, got); err != nil {
++		t.Fatal(err)
++	}
++	if string(got) != banner {
++		t.Fatalf("banner = %q, want %q", got, banner)
++	}
++}
++
++func TestWarmDialerEvictsServerClosedConn(t *testing.T) {
++	var (
++		mu       sync.Mutex
++		initial  []net.Conn
++		echoMode atomic.Bool
++		accepted atomic.Int32
++	)
++	addr := startTestTCPServer(t, func(c net.Conn) {
++		if echoMode.Load() {
++			accepted.Add(1)
++			defer c.Close()
++			_, _ = io.Copy(c, c)
++			return
++		}
++		mu.Lock()
++		initial = append(initial, c)
++		mu.Unlock()
++		accepted.Add(1)
++	})
++
++	base := &stubDialer{}
++	w := newWarmDialer(base, &BasicOption{Preconnect: 1}).(*warmDialer)
++	defer w.Close()
++
++	c1, err := w.DialContext(context.Background(), "tcp", addr)
++	if err != nil {
++		t.Fatal(err)
++	}
++	_ = c1.Close()
++
++	// Wait until both the direct dial and the initial warm conn are accepted and pooled.
++	deadline := time.Now().Add(2 * time.Second)
++	for {
++		w.mu.Lock()
++		n := len(w.conns)
++		w.mu.Unlock()
++		if n == 1 && accepted.Load() >= 2 {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("timed out waiting for pooled conn (conns=%d, accepted=%d)", n, accepted.Load())
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++
++	// Switch future accepts to echo mode, then close every server socket accepted so far.
++	echoMode.Store(true)
++	mu.Lock()
++	toClose := initial
++	initial = nil
++	mu.Unlock()
++	for _, sc := range toClose {
++		_ = sc.Close()
++	}
++	beforeReplace := accepted.Load()
++
++	// Wait for the dead pooled conn to be probed, evicted, and replaced in the pool.
++	deadline = time.Now().Add(2 * time.Second)
++	for {
++		w.mu.Lock()
++		n := len(w.conns)
++		w.mu.Unlock()
++		if accepted.Load() > beforeReplace && n == 1 {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("dead pooled conn was not evicted and replaced (conns=%d, accepted=%d)", n, accepted.Load())
++		}
++		time.Sleep(20 * time.Millisecond)
++	}
++
++	c2, err := w.DialContext(context.Background(), "tcp", addr)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer c2.Close()
++	_ = c2.SetDeadline(time.Now().Add(3 * time.Second))
++	if _, err := c2.Write([]byte("ok")); err != nil {
++		t.Fatal(err)
++	}
++	buf := make([]byte, 2)
++	if _, err := io.ReadFull(c2, buf); err != nil {
++		t.Fatal(err)
++	}
++	if string(buf) != "ok" {
++		t.Fatalf("echo = %q, want ok", buf)
++	}
++}
++
++func TestWarmDialerCloseCancelsInflight(t *testing.T) {
++	dialStarted := make(chan struct{})
++	dialCanceled := make(chan struct{})
++	var once sync.Once
++	base := &stubDialer{
++		dialFn: func(ctx context.Context, network, address string) (net.Conn, error) {
++			if ctx == context.Background() {
++				// Direct first dial succeeds via pipe.
++				c1, c2 := net.Pipe()
++				go func() {
++					_, _ = io.Copy(io.Discard, c2)
++					_ = c2.Close()
++				}()
++				return c1, nil
++			}
++			once.Do(func() { close(dialStarted) })
++			<-ctx.Done()
++			select {
++			case <-dialCanceled:
++			default:
++				close(dialCanceled)
++			}
++			return nil, ctx.Err()
++		},
++	}
++
++	w := newWarmDialer(base, &BasicOption{Preconnect: 1}).(*warmDialer)
++	c, err := w.DialContext(context.Background(), "tcp", "127.0.0.1:443")
++	if err != nil {
++		t.Fatal(err)
++	}
++	_ = c.Close()
++
++	select {
++	case <-dialStarted:
++	case <-time.After(time.Second):
++		t.Fatal("background prepareOne did not start")
++	}
++
++	if err := w.Close(); err != nil {
++		t.Fatal(err)
++	}
++
++	select {
++	case <-dialCanceled:
++	case <-time.After(time.Second):
++		t.Fatal("Close() did not cancel in-flight preconnect dial")
++	}
++}
++
++func TestWarmDialerExponentialBackoffAndLifetimeRecovery(t *testing.T) {
++	base := &stubDialer{
++		dialFn: func(ctx context.Context, network, address string) (net.Conn, error) {
++			return nil, errors.New("dial failed")
++		},
++	}
++	w := newWarmDialer(base, &BasicOption{Preconnect: 1}).(*warmDialer)
++	defer w.Close()
++
++	w.mu.Lock()
++	w.filling = true
++	w.gen = 1
++	w.network = "tcp"
++	w.inflight = 1
++	w.mu.Unlock()
++	before := time.Now()
++	w.prepareOne(w.ctx, 1, "tcp", "127.0.0.1:1")
++	w.mu.Lock()
++	b1 := w.errUntil.Sub(before)
++	w.inflight = 1
++	w.mu.Unlock()
++
++	before2 := time.Now()
++	w.prepareOne(w.ctx, 1, "tcp", "127.0.0.1:1")
++	w.mu.Lock()
++	b2 := w.errUntil.Sub(before2)
++	w.mu.Unlock()
++
++	if b1 < warmErrBackoff-50*time.Millisecond || b2 < 2*warmErrBackoff-50*time.Millisecond {
++		t.Fatalf("expected exponential backoff: b1=%v b2=%v", b1, b2)
++	}
++
++	// Verify lifetime learning and single-step recovery even when multiple conns age out together.
++	w.recordDead(4 * time.Second)
++	w.mu.Lock()
++	if w.lifetime != 4*time.Second {
++		t.Fatalf("lifetime = %v, want 4s", w.lifetime)
++	}
++	expiredAt := time.Now().Add(-5 * time.Second)
++	p1, p2 := net.Pipe()
++	p3, p4 := net.Pipe()
++	defer p2.Close()
++	defer p4.Close()
++	w.conns = []warmEntry{{conn: p1, at: expiredAt}, {conn: p3, at: expiredAt}}
++	w.mu.Unlock()
++
++	if got := w.take("tcp"); got != nil {
++		_ = got.Close()
++		t.Fatal("expected aged-out conns to be evicted")
++	}
++	w.mu.Lock()
++	if w.lifetime != 5*time.Second {
++		t.Fatalf("recovered lifetime = %v, want 5s (single 25%% step)", w.lifetime)
++	}
++	w.mu.Unlock()
++}
++
++func TestWarmDialerTCP4NetworkIsolation(t *testing.T) {
++	addr := startTestTCPServer(t, func(c net.Conn) {
++		defer c.Close()
++		_, _ = io.Copy(c, c)
++	})
++	var lastNet atomic.Value
++	base := &stubDialer{
++		dialFn: func(ctx context.Context, network, address string) (net.Conn, error) {
++			lastNet.Store(network)
++			var d net.Dialer
++			return d.DialContext(ctx, network, address)
++		},
++	}
++	w := newWarmDialer(base, &BasicOption{Preconnect: 1}).(*warmDialer)
++	defer w.Close()
++
++	c1, err := w.DialContext(context.Background(), "tcp4", addr)
++	if err != nil {
++		t.Fatal(err)
++	}
++	_ = c1.Close()
++
++	deadline := time.Now().Add(2 * time.Second)
++	for {
++		w.mu.Lock()
++		n := len(w.conns)
++		w.mu.Unlock()
++		if n == 1 {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatal("timed out waiting for tcp4 pool to fill")
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++
++	if got, _ := lastNet.Load().(string); got != "tcp4" {
++		t.Fatalf("background refill network = %q, want tcp4", got)
++	}
++
++	// A mismatched network ("tcp") must bypass the tcp4 pool.
++	dialsBefore := base.dials.Load()
++	cMismatch, err := w.DialContext(context.Background(), "tcp", addr)
++	if err != nil {
++		t.Fatal(err)
++	}
++	_ = cMismatch.Close()
++	if base.dials.Load() != dialsBefore+1 {
++		t.Fatal("mismatched network consumed tcp4 pooled conn")
++	}
++
++	// Matching "tcp4" dial reuses the pooled conn.
++	w.mu.Lock()
++	w.errUntil = time.Now().Add(time.Minute)
++	w.mu.Unlock()
++	dialsBefore = base.dials.Load()
++	c2, err := w.DialContext(context.Background(), "tcp4", addr)
++	if err != nil {
++		t.Fatal(err)
++	}
++	_ = c2.Close()
++	if base.dials.Load() != dialsBefore {
++		t.Fatalf("tcp4 dial did not reuse pool: dials=%d want=%d", base.dials.Load(), dialsBefore)
++	}
++}
++
++func TestWarmDialerIdleStopCancelsInflight(t *testing.T) {
++	dialStarted := make(chan struct{})
++	dialCanceled := make(chan struct{})
++	var once sync.Once
++	base := &stubDialer{
++		dialFn: func(ctx context.Context, network, address string) (net.Conn, error) {
++			if ctx == context.Background() {
++				c1, c2 := net.Pipe()
++				go func() {
++					_, _ = io.Copy(io.Discard, c2)
++					_ = c2.Close()
++				}()
++				return c1, nil
++			}
++			once.Do(func() { close(dialStarted) })
++			<-ctx.Done()
++			select {
++			case <-dialCanceled:
++			default:
++				close(dialCanceled)
++			}
++			return nil, ctx.Err()
++		},
++	}
++
++	w := newWarmDialer(base, &BasicOption{Preconnect: 1}).(*warmDialer)
++	defer w.Close()
++
++	c, err := w.DialContext(context.Background(), "tcp", "127.0.0.1:443")
++	if err != nil {
++		t.Fatal(err)
++	}
++	_ = c.Close()
++
++	select {
++	case <-dialStarted:
++	case <-time.After(time.Second):
++		t.Fatal("background prepareOne did not start")
++	}
++
++	// Force idle timeout and wake fill().
++	w.mu.Lock()
++	w.lastUse = time.Now().Add(-warmIdleStop - time.Second)
++	w.mu.Unlock()
++	w.wake()
++
++	select {
++	case <-dialCanceled:
++	case <-time.After(time.Second):
++		t.Fatal("idle stop did not cancel in-flight preconnect dial")
++	}
++}
++
++func TestWarmDialerDirectDialClearsBackoff(t *testing.T) {
++	addr := startTestTCPServer(t, func(c net.Conn) {
++		defer c.Close()
++		_, _ = io.Copy(io.Discard, c)
++	})
++	base := &stubDialer{}
++	w := newWarmDialer(base, &BasicOption{Preconnect: 1}).(*warmDialer)
++	defer w.Close()
++
++	// Seed an active pool in backoff state with no pooled conns.
++	w.mu.Lock()
++	w.addr = addr
++	w.network = "tcp"
++	w.lastUse = time.Now()
++	w.errStreak = 3
++	w.errUntil = time.Now().Add(time.Minute)
++	fillCtx, fillCancel := context.WithCancel(w.ctx)
++	w.gen++
++	gen := w.gen
++	w.filling = true
++	w.fillCancel = fillCancel
++	go w.fill(fillCtx, gen)
++	w.mu.Unlock()
++
++	// A successful real direct dial should clear backoff and refill the pool.
++	c, err := w.DialContext(context.Background(), "tcp", addr)
++	if err != nil {
++		t.Fatal(err)
++	}
++	_ = c.Close()
++
++	deadline := time.Now().Add(2 * time.Second)
++	for {
++		w.mu.Lock()
++		n := len(w.conns)
++		streak := w.errStreak
++		w.mu.Unlock()
++		if n == 1 && streak == 0 {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("backoff was not cleared by direct dial (conns=%d, errStreak=%d)", n, streak)
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++}
+diff --git a/constant/healthcheck.go b/constant/healthcheck.go
+new file mode 100644
+index 0000000..de879db
+--- /dev/null
++++ b/constant/healthcheck.go
+@@ -0,0 +1,16 @@
++package constant
++
++import "context"
++
++type healthCheckKey struct{}
++
++// WithHealthCheck marks ctx as carrying a delay test rather than user traffic.
++func WithHealthCheck(ctx context.Context) context.Context {
++	return context.WithValue(ctx, healthCheckKey{}, true)
++}
++
++// IsHealthCheck reports whether ctx was marked by WithHealthCheck.
++func IsHealthCheck(ctx context.Context) bool {
++	v, _ := ctx.Value(healthCheckKey{}).(bool)
++	return v
++}
+-- 
+2.55.0.windows.5
+

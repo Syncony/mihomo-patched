@@ -1,0 +1,356 @@
+From b7e73d7a45bf094a0dc61f3ab9b71a708d45cf6f Mon Sep 17 00:00:00 2001
+From: ci <ci@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 13:36:12 +0800
+Subject: [PATCH] fix(tls): add X25519MLKEM768 key share to REALITY ClientHello
+
+Xray-core >= v26.9.8 requires the ClientHello to carry an X25519MLKEM768
+key share before any plain X25519 entry for REALITY authentication.
+Classical uTLS fingerprints (e.g. chrome120, firefox120, safari16, ios,
+edge, qq) omit it, and the existing support-x25519mlkem768 flag only
+removed the share when false.
+
+Insert X25519MLKEM768 immediately before plain X25519 (preserving any
+leading GREASE placeholder), reorder it if already present after X25519,
+and apply the augmented spec via HelloCustom only when a modification is
+actually needed. Fingerprints that already satisfy this order (e.g.
+chrome, firefox, safari, randomized) or have no KeyShareExtension stay on
+the native uTLS path.
+---
+ component/tls/reality.go   |  41 ++++++++---
+ component/tls/utls.go      | 109 +++++++++++++++++++++++++++
+ component/tls/utls_test.go | 147 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 287 insertions(+), 10 deletions(-)
+ create mode 100644 component/tls/utls_test.go
+
+diff --git a/component/tls/reality.go b/component/tls/reality.go
+index ff6a0a3..6e3209e 100644
+--- a/component/tls/reality.go
++++ b/component/tls/reality.go
+@@ -48,20 +48,41 @@ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHello
+ 			VerifyConnection:       verifier.VerifyConnection,
+ 		}
+ 
+-		uConn := utls.UClient(conn, uConfig, fingerprint)
+-		verifier.UConn = uConn
+-		err := uConn.BuildHandshakeState()
++		var (
++			uConn *utls.UConn
++			err   error
++		)
++		if realityConfig.SupportX25519MLKEM768 {
++			// Xray-core >= v26.9.8 requires an X25519MLKEM768 key share before plain X25519.
++			// Classical fingerprints omit it, so augment a fresh copy of the preset spec and
++			// apply it via HelloCustom (uTLS generates key share data only inside ApplyPreset).
++			// Fingerprints that already carry X25519MLKEM768 in place keep the native path.
++			spec, modified, specErr := specWithX25519MLKEM768(fingerprint)
++			if specErr == nil && modified {
++				uConn = utls.UClient(conn, uConfig, utls.HelloCustom)
++				verifier.UConn = uConn
++				err = uConn.ApplyPreset(&spec)
++				if err == nil {
++					err = uConn.BuildHandshakeState()
++				}
++			} else {
++				uConn = utls.UClient(conn, uConfig, fingerprint)
++				verifier.UConn = uConn
++				err = uConn.BuildHandshakeState()
++			}
++		} else {
++			// Old reality server: remove X25519MLKEM768 to avoid incompatibility.
++			uConn = utls.UClient(conn, uConfig, fingerprint)
++			verifier.UConn = uConn
++			err = uConn.BuildHandshakeState()
++			if err == nil {
++				err = BuildRemovedX25519MLKEM768HandshakeState(uConn)
++			}
++		}
+ 		if err != nil {
+ 			return nil, err
+ 		}
+ 
+-		if !realityConfig.SupportX25519MLKEM768 { // for X25519MLKEM768 does not work properly with the old reality server
+-			err = BuildRemovedX25519MLKEM768HandshakeState(uConn)
+-			if err != nil {
+-				return nil, err
+-			}
+-		}
+-
+ 		hello := uConn.HandshakeState.Hello
+ 		rawSessionID := hello.Raw[39 : 39+32] // the location of session ID
+ 		for i := range rawSessionID {         // https://github.com/golang/go/issues/5373
+diff --git a/component/tls/utls.go b/component/tls/utls.go
+index aac199a..31cea2c 100644
+--- a/component/tls/utls.go
++++ b/component/tls/utls.go
+@@ -306,6 +306,115 @@ func BuildRemovedX25519MLKEM768HandshakeState(c *UConn) error {
+ 	return nil
+ }
+ 
++// specWithX25519MLKEM768 returns a fresh ClientHelloSpec for fingerprint with
++// X25519MLKEM768 placed before plain X25519 (and after any leading GREASE
++// placeholder) in both SupportedCurvesExtension and KeyShareExtension.
++// modified is false when the fingerprint already satisfies this ordering or
++// carries no KeyShareExtension (e.g. TLS 1.2-only fingerprints).
++func specWithX25519MLKEM768(fingerprint UClientHelloID) (utls.ClientHelloSpec, bool, error) {
++	spec, err := utls.UTLSIdToSpec(fingerprint)
++	if err != nil {
++		return spec, false, err
++	}
++	var (
++		curvesExt *utls.SupportedCurvesExtension
++		ksExt     *utls.KeyShareExtension
++	)
++	for _, extension := range spec.Extensions {
++		if ce, ok := extension.(*utls.SupportedCurvesExtension); ok {
++			curvesExt = ce
++		}
++		if ks, ok := extension.(*utls.KeyShareExtension); ok {
++			ksExt = ks
++		}
++	}
++	if ksExt == nil {
++		return spec, false, nil
++	}
++
++	modified := false
++	if curvesExt != nil {
++		if ensureMLKEMBeforeX25519Curves(&curvesExt.Curves) {
++			modified = true
++		}
++	}
++	if ensureMLKEMBeforeX25519KeyShares(&ksExt.KeyShares) {
++		modified = true
++	}
++	return spec, modified, nil
++}
++
++func ensureMLKEMBeforeX25519Curves(curves *[]utls.CurveID) bool {
++	s := *curves
++	pqIdx := slices.Index(s, utls.X25519MLKEM768)
++	xIdx := slices.Index(s, utls.X25519)
++	if pqIdx >= 0 {
++		if xIdx < 0 || pqIdx < xIdx {
++			return false
++		}
++		// Move existing X25519MLKEM768 immediately before X25519.
++		copy(s[xIdx+1:pqIdx+1], s[xIdx:pqIdx])
++		s[xIdx] = utls.X25519MLKEM768
++		return true
++	}
++	insertAt := xIdx
++	if insertAt < 0 {
++		insertAt = 0
++		for insertAt < len(s) && s[insertAt] == utls.GREASE_PLACEHOLDER {
++			insertAt++
++		}
++	}
++	*curves = slices.Insert(s, insertAt, utls.X25519MLKEM768)
++	return true
++}
++
++func ensureMLKEMBeforeX25519KeyShares(shares *[]utls.KeyShare) bool {
++	s := *shares
++	pqIdx, xIdx := -1, -1
++	for i, share := range s {
++		if pqIdx < 0 && share.Group == utls.X25519MLKEM768 {
++			pqIdx = i
++		}
++		if xIdx < 0 && share.Group == utls.X25519 {
++			xIdx = i
++		}
++	}
++	if pqIdx >= 0 {
++		if xIdx < 0 || pqIdx < xIdx {
++			return false
++		}
++		item := s[pqIdx]
++		copy(s[xIdx+1:pqIdx+1], s[xIdx:pqIdx])
++		s[xIdx] = item
++		return true
++	}
++	insertAt := xIdx
++	if insertAt < 0 {
++		insertAt = 0
++		for insertAt < len(s) && s[insertAt].Group == utls.GREASE_PLACEHOLDER {
++			insertAt++
++		}
++	}
++	// Data is left empty: ApplyPreset generates the hybrid key pair.
++	*shares = slices.Insert(s, insertAt, utls.KeyShare{Group: utls.X25519MLKEM768})
++	return true
++}
++
++// BuildAddedX25519MLKEM768HandshakeState applies a ClientHelloSpec with the
++// X25519MLKEM768 hybrid key share placed before plain X25519 (and after any
++// leading GREASE entry). Must be called on a UConn created with utls.HelloCustom
++// before the first BuildHandshakeState.
++func BuildAddedX25519MLKEM768HandshakeState(c *UConn, fingerprint UClientHelloID) error {
++	spec, _, err := specWithX25519MLKEM768(fingerprint)
++	if err != nil {
++		return err
++	}
++	if err := c.ApplyPreset(&spec); err != nil {
++		return err
++	}
++	return c.BuildHandshakeState()
++}
++
+ func GetTLSConnectionState(conn net.Conn) (tlsState tls.ConnectionState) {
+ 	switch tlsConn := conn.(type) {
+ 	case interface{ ConnectionState() tls.ConnectionState }:
+diff --git a/component/tls/utls_test.go b/component/tls/utls_test.go
+new file mode 100644
+index 0000000..c775ee2
+--- /dev/null
++++ b/component/tls/utls_test.go
+@@ -0,0 +1,147 @@
++package tls
++
++import (
++	"net"
++	"testing"
++
++	utls "github.com/metacubex/utls"
++	"golang.org/x/exp/slices"
++)
++
++func TestSpecWithX25519MLKEM768(t *testing.T) {
++	t.Run("modern fingerprints keep native path", func(t *testing.T) {
++		for _, name := range []string{"chrome", "firefox", "safari", "randomized"} {
++			fp, ok := GetFingerprint(name)
++			if !ok {
++				t.Fatalf("missing fingerprint %q", name)
++			}
++			_, modified, err := specWithX25519MLKEM768(fp)
++			if err != nil {
++				t.Fatalf("%s: unexpected error: %v", name, err)
++			}
++			if modified {
++				t.Fatalf("%s: expected unmodified native fingerprint", name)
++			}
++		}
++	})
++
++	t.Run("classical fingerprints preserve GREASE and insert before X25519", func(t *testing.T) {
++		cases := []struct {
++			name      string
++			hasGrease bool
++		}{
++			{"chrome120", true},
++			{"safari16", true},
++			{"ios", true},
++			{"edge", true},
++			{"qq", true},
++			{"firefox120", false},
++		}
++		for _, tc := range cases {
++			fp, ok := GetFingerprint(tc.name)
++			if !ok {
++				t.Fatalf("missing fingerprint %q", tc.name)
++			}
++			spec, modified, err := specWithX25519MLKEM768(fp)
++			if err != nil {
++				t.Fatalf("%s: unexpected error: %v", tc.name, err)
++			}
++			if !modified {
++				t.Fatalf("%s: expected spec to be modified", tc.name)
++			}
++
++			var curves []utls.CurveID
++			var shareGroups []utls.CurveID
++			for _, ext := range spec.Extensions {
++				if ce, ok := ext.(*utls.SupportedCurvesExtension); ok {
++					curves = ce.Curves
++				}
++				if ks, ok := ext.(*utls.KeyShareExtension); ok {
++					for _, s := range ks.KeyShares {
++						shareGroups = append(shareGroups, s.Group)
++					}
++				}
++			}
++
++			if tc.hasGrease {
++				if len(curves) < 3 || curves[0] != utls.GREASE_PLACEHOLDER {
++					t.Fatalf("%s: GREASE must remain first curve, got %v", tc.name, curves)
++				}
++				if len(shareGroups) < 3 || shareGroups[0] != utls.GREASE_PLACEHOLDER {
++					t.Fatalf("%s: GREASE must remain first key share, got %v", tc.name, shareGroups)
++				}
++			}
++
++			pqCurve := slices.Index(curves, utls.X25519MLKEM768)
++			xCurve := slices.Index(curves, utls.X25519)
++			if pqCurve < 0 || xCurve < 0 || pqCurve >= xCurve {
++				t.Fatalf("%s: X25519MLKEM768 must precede X25519 in curves: %v", tc.name, curves)
++			}
++			pqShare := slices.Index(shareGroups, utls.X25519MLKEM768)
++			xShare := slices.Index(shareGroups, utls.X25519)
++			if pqShare < 0 || xShare < 0 || pqShare >= xShare {
++				t.Fatalf("%s: X25519MLKEM768 must precede X25519 in key shares: %v", tc.name, shareGroups)
++			}
++
++			c1, c2 := net.Pipe()
++			uConn := utls.UClient(c1, &utls.Config{ServerName: "example.com"}, utls.HelloCustom)
++			err = BuildAddedX25519MLKEM768HandshakeState(uConn, fp)
++			_ = c1.Close()
++			_ = c2.Close()
++			if err != nil {
++				t.Fatalf("%s: BuildAddedX25519MLKEM768HandshakeState failed: %v", tc.name, err)
++			}
++			ks := uConn.HandshakeState.State13.KeyShareKeys
++			if ks == nil || ks.Mlkem == nil || ks.MlkemEcdhe == nil || ks.Ecdhe == nil {
++				t.Fatalf("%s: expected both hybrid and plain X25519 keys generated", tc.name)
++			}
++			foundHybrid := false
++			for _, share := range uConn.HandshakeState.Hello.KeyShares {
++				if share.Group == utls.X25519MLKEM768 && len(share.Data) == 1216 {
++					foundHybrid = true
++					break
++				}
++			}
++			if !foundHybrid {
++				t.Fatalf("%s: missing 1216-byte X25519MLKEM768 key share data", tc.name)
++			}
++		}
++	})
++
++	t.Run("tls12-only fingerprint without KeyShareExtension stays unmodified", func(t *testing.T) {
++		fp, ok := GetFingerprint("android")
++		if !ok {
++			t.Fatal("missing android fingerprint")
++		}
++		_, modified, err := specWithX25519MLKEM768(fp)
++		if err != nil {
++			t.Fatalf("unexpected error: %v", err)
++		}
++		if modified {
++			t.Fatal("expected android fingerprint without KeyShareExtension to remain unmodified")
++		}
++	})
++
++	t.Run("reorders X25519MLKEM768 when placed after X25519", func(t *testing.T) {
++		curves := []utls.CurveID{utls.GREASE_PLACEHOLDER, utls.X25519, utls.CurveP256, utls.X25519MLKEM768}
++		if !ensureMLKEMBeforeX25519Curves(&curves) {
++			t.Fatal("expected curves reorder")
++		}
++		wantCurves := []utls.CurveID{utls.GREASE_PLACEHOLDER, utls.X25519MLKEM768, utls.X25519, utls.CurveP256}
++		if !slices.Equal(curves, wantCurves) {
++			t.Fatalf("curves = %v, want %v", curves, wantCurves)
++		}
++
++		shares := []utls.KeyShare{
++			{Group: utls.GREASE_PLACEHOLDER},
++			{Group: utls.X25519},
++			{Group: utls.X25519MLKEM768},
++		}
++		if !ensureMLKEMBeforeX25519KeyShares(&shares) {
++			t.Fatal("expected key shares reorder")
++		}
++		if shares[0].Group != utls.GREASE_PLACEHOLDER || shares[1].Group != utls.X25519MLKEM768 || shares[2].Group != utls.X25519 {
++			t.Fatalf("unexpected key share order: %v", shares)
++		}
++	})
++}
+-- 
+2.55.0.windows.5
+
