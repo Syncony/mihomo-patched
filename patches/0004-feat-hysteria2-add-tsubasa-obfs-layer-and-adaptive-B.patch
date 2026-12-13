@@ -1,0 +1,3765 @@
+From 9591a6da705a98ef3df46c35ec068f8e72365e7a Mon Sep 17 00:00:00 2001
+From: Syncony <110027245+Syncony@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 11:51:40 +0800
+Subject: [PATCH] feat(hysteria2): add tsubasa obfs layer and adaptive
+ Brutal/BBR CC
+
+---
+ adapter/outbound/hysteria2.go              |   66 +-
+ listener/config/hysteria2.go               |    6 +
+ listener/sing_hysteria2/server.go          |   20 +
+ transport/hysteria/tsubasa/conn.go         | 1654 ++++++++++++++++++++
+ transport/hysteria/tsubasa/fec.go          |  598 +++++++++
+ transport/hysteria/tsubasa/proto.go        |  543 ++++++
+ transport/hysteria/tsubasa/tsubasa_test.go |  396 +++
+ transport/tuic/congestion_v2/bbr_sender.go |   22 +-
+ transport/tuic/congestion_v2/brutal.go     |  215 ++-
+ 9 files changed, 3463 insertions(+), 57 deletions(-)
+ create mode 100644 transport/hysteria/tsubasa/conn.go
+ create mode 100644 transport/hysteria/tsubasa/fec.go
+ create mode 100644 transport/hysteria/tsubasa/proto.go
+ create mode 100644 transport/hysteria/tsubasa/tsubasa_test.go
+
+diff --git a/adapter/outbound/hysteria2.go b/adapter/outbound/hysteria2.go
+index 4731611..064b2f4 100644
+--- a/adapter/outbound/hysteria2.go
++++ b/adapter/outbound/hysteria2.go
+@@ -15,6 +15,7 @@ import (
+ 	"github.com/metacubex/mihomo/component/resolver"
+ 	C "github.com/metacubex/mihomo/constant"
+ 	"github.com/metacubex/mihomo/log"
++	"github.com/metacubex/mihomo/transport/hysteria/tsubasa"
+ 	"github.com/metacubex/mihomo/transport/tuic/common"
+ 
+ 	"github.com/metacubex/http"
+@@ -50,6 +51,13 @@ type Hysteria2Option struct {
+ 	ObfsPassword      string     `proxy:"obfs-password,omitempty"`
+ 	ObfsMinPacketSize int        `proxy:"obfs-min-packet-size,omitempty"`
+ 	ObfsMaxPacketSize int        `proxy:"obfs-max-packet-size,omitempty"`
++	ObfsPaths         int        `proxy:"obfs-paths,omitempty"`
++	ObfsFEC           *bool      `proxy:"obfs-fec,omitempty"`
++	ObfsFECGen        int        `proxy:"obfs-fec-gen,omitempty"`
++	ObfsFECMin        int        `proxy:"obfs-fec-min,omitempty"`
++	ObfsFECTarget     float64    `proxy:"obfs-fec-target,omitempty"`
++	ObfsWindow        string     `proxy:"obfs-window,omitempty"`
++	ObfsMTU           int        `proxy:"obfs-mtu,omitempty"`
+ 	SNI               string     `proxy:"sni,omitempty"`
+ 	ECHOpts           ECHOptions `proxy:"ech-opts,omitempty"`
+ 	SkipCertVerify    bool       `proxy:"skip-cert-verify,omitempty"`
+@@ -146,6 +154,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
+ 	var salamanderPassword string
+ 	var geckoPassword string
+ 	var geckoMinPacketSize, geckoMaxPacketSize int
++	var useTsubasaObfs bool
+ 	if len(option.Obfs) > 0 {
+ 		if option.ObfsPassword == "" {
+ 			return nil, errors.New("missing obfs password")
+@@ -157,6 +166,8 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
+ 			geckoPassword = option.ObfsPassword
+ 			geckoMinPacketSize = option.ObfsMinPacketSize
+ 			geckoMaxPacketSize = option.ObfsMaxPacketSize
++		case "tsubasa":
++			useTsubasaObfs = true
+ 		default:
+ 			return nil, fmt.Errorf("unknown obfs type: %s", option.Obfs)
+ 		}
+@@ -203,6 +214,24 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
+ 		MaxStreamReceiveWindow:         option.MaxStreamReceiveWindow,
+ 		InitialConnectionReceiveWindow: option.InitialConnectionReceiveWindow,
+ 		MaxConnectionReceiveWindow:     option.MaxConnectionReceiveWindow,
++		DisablePathMTUDiscovery:        useTsubasaObfs,
++	}
++
++	var packetListener qtls.PacketDialer = outbound.dialer
++	if useTsubasaObfs {
++		packetListener = &tsubasaPacketDialer{
++			inner: outbound.dialer,
++			paths: option.ObfsPaths,
++			opts: tsubasa.TsubasaOptions{
++				Password:  option.ObfsPassword,
++				FEC:       option.ObfsFEC,
++				FECGen:    option.ObfsFECGen,
++				FECMin:    option.ObfsFECMin,
++				FECTarget: option.ObfsFECTarget,
++				Window:    option.ObfsWindow,
++				MTU:       option.ObfsMTU,
++			},
++		}
+ 	}
+ 
+ 	clientOptions := hysteria2.ClientOptions{
+@@ -220,7 +249,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
+ 		UDPDisabled:        false,
+ 		UdpMTU:             option.UdpMTU,
+ 		ServerAddress:      M.ParseSocksaddr(addr),
+-		PacketListener:     outbound.dialer,
++		PacketListener:     packetListener,
+ 		QuicDialer: qtls.QuicDialerFunc(func(ctx context.Context, addr string, dialer qtls.PacketDialer, tlsCfg *tls.Config, cfg *quic.Config, early bool) (net.PacketConn, *quic.Conn, error) {
+ 			err := echConfig.ClientHandle(ctx, tlsCfg)
+ 			if err != nil {
+@@ -319,3 +348,38 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
+ 
+ 	return outbound, nil
+ }
++
++type tsubasaPacketDialer struct {
++	inner qtls.PacketDialer
++	paths int
++	opts  tsubasa.TsubasaOptions
++}
++
++func (d *tsubasaPacketDialer) ListenPacket(ctx context.Context, network, address string, rAddrPort netip.AddrPort) (net.PacketConn, error) {
++	n := d.paths
++	if n < 1 {
++		n = 1
++	}
++	if n > 16 {
++		n = 16
++	}
++	conns := make([]net.PacketConn, 0, n)
++	for i := 0; i < n; i++ {
++		c, err := d.inner.ListenPacket(ctx, network, address, rAddrPort)
++		if err != nil {
++			for _, opened := range conns {
++				_ = opened.Close()
++			}
++			return nil, err
++		}
++		conns = append(conns, c)
++	}
++	wrapped, err := tsubasa.WrapClientPacketConnTsubasa(conns, net.UDPAddrFromAddrPort(rAddrPort), d.opts)
++	if err != nil {
++		for _, opened := range conns {
++			_ = opened.Close()
++		}
++		return nil, err
++	}
++	return wrapped, nil
++}
+diff --git a/listener/config/hysteria2.go b/listener/config/hysteria2.go
+index 16a3ce8..3b23e11 100644
+--- a/listener/config/hysteria2.go
++++ b/listener/config/hysteria2.go
+@@ -14,6 +14,12 @@ type Hysteria2Server struct {
+ 	ObfsPassword          string            `yaml:"obfs-password" json:"obfs-password,omitempty"`
+ 	ObfsMinPacketSize     int               `yaml:"obfs-min-packet-size" json:"obfs-min-packet-size,omitempty"`
+ 	ObfsMaxPacketSize     int               `yaml:"obfs-max-packet-size" json:"obfs-max-packet-size,omitempty"`
++	ObfsFEC               *bool             `yaml:"obfs-fec" json:"obfs-fec,omitempty"`
++	ObfsFECGen            int               `yaml:"obfs-fec-gen" json:"obfs-fec-gen,omitempty"`
++	ObfsFECMin            int               `yaml:"obfs-fec-min" json:"obfs-fec-min,omitempty"`
++	ObfsFECTarget         float64           `yaml:"obfs-fec-target" json:"obfs-fec-target,omitempty"`
++	ObfsWindow            string            `yaml:"obfs-window" json:"obfs-window,omitempty"`
++	ObfsMTU               int               `yaml:"obfs-mtu" json:"obfs-mtu,omitempty"`
+ 	Certificate           string            `yaml:"certificate" json:"certificate"`
+ 	PrivateKey            string            `yaml:"private-key" json:"private-key"`
+ 	ClientAuthType        string            `yaml:"client-auth-type" json:"client-auth-type,omitempty"`
+diff --git a/listener/sing_hysteria2/server.go b/listener/sing_hysteria2/server.go
+index 08f9cbc..bb597e7 100644
+--- a/listener/sing_hysteria2/server.go
++++ b/listener/sing_hysteria2/server.go
+@@ -22,6 +22,7 @@ import (
+ 	"github.com/metacubex/mihomo/listener/sing"
+ 	"github.com/metacubex/mihomo/log"
+ 	"github.com/metacubex/mihomo/ntp"
++	"github.com/metacubex/mihomo/transport/hysteria/tsubasa"
+ 	"github.com/metacubex/mihomo/transport/tuic/common"
+ 
+ 	"github.com/metacubex/http"
+@@ -102,6 +103,7 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
+ 	var salamanderPassword string
+ 	var geckoPassword string
+ 	var geckoMinPacketSize, geckoMaxPacketSize int
++	var useTsubasaObfs bool
+ 	if len(config.Obfs) > 0 {
+ 		if config.ObfsPassword == "" {
+ 			return nil, errors.New("missing obfs password")
+@@ -113,6 +115,8 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
+ 			geckoPassword = config.ObfsPassword
+ 			geckoMinPacketSize = config.ObfsMinPacketSize
+ 			geckoMaxPacketSize = config.ObfsMaxPacketSize
++		case "tsubasa":
++			useTsubasaObfs = true
+ 		default:
+ 			return nil, fmt.Errorf("unknown obfs type: %s", config.Obfs)
+ 		}
+@@ -211,6 +215,7 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
+ 		MaxStreamReceiveWindow:         config.MaxStreamReceiveWindow,
+ 		InitialConnectionReceiveWindow: config.InitialConnectionReceiveWindow,
+ 		MaxConnectionReceiveWindow:     config.MaxConnectionReceiveWindow,
++		DisablePathMTUDiscovery:        useTsubasaObfs,
+ 	}
+ 
+ 	service, err := hysteria2.NewService[string](hysteria2.ServiceOptions{
+@@ -260,6 +265,21 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
+ 			log.Warnln("Failed to Reuse UDP Address: %s", err)
+ 		}
+ 
++		if useTsubasaObfs {
++			ul, err = tsubasa.WrapServerPacketConnTsubasa(ul, tsubasa.TsubasaOptions{
++				Password:  config.ObfsPassword,
++				FEC:       config.ObfsFEC,
++				FECGen:    config.ObfsFECGen,
++				FECMin:    config.ObfsFECMin,
++				FECTarget: config.ObfsFECTarget,
++				Window:    config.ObfsWindow,
++				MTU:       config.ObfsMTU,
++			})
++			if err != nil {
++				return nil, err
++			}
++		}
++
+ 		sl.udpListeners = append(sl.udpListeners, ul)
+ 		sl.services = append(sl.services, service)
+ 
+diff --git a/transport/hysteria/tsubasa/conn.go b/transport/hysteria/tsubasa/conn.go
+new file mode 100644
+index 0000000..8b07eb4
+--- /dev/null
++++ b/transport/hysteria/tsubasa/conn.go
+@@ -0,0 +1,1654 @@
++package tsubasa
++
++import (
++	"crypto/rand"
++	"encoding/binary"
++	"errors"
++	"io"
++	"net"
++	"os"
++	"sync"
++	"sync/atomic"
++	"time"
++)
++
++const (
++	tsDefaultMTU           = 1452
++	tsDefaultFECGen        = 8
++	tsDefaultFECMin        = 1
++	tsDefaultFECTarget     = 0.001
++	tsFECFlushInterval     = 15 * time.Millisecond
++	tsFecCfgInterval       = 500 * time.Millisecond
++	tsEvalInterval         = 250 * time.Millisecond
++	tsAckInterval          = 80 * time.Millisecond
++	tsDeadPackets          = 20
++	tsDeadAfter            = time.Second
++	tsProbeBusy            = 100 * time.Millisecond
++	tsProbeIdle            = 5 * time.Second
++	tsProbeDead            = time.Second
++	tsProbeNew             = 15 * time.Millisecond
++	tsBusyFor              = 2 * time.Second
++	tsMaxServerSessions    = 4096
++	tsProbeRateBurst       = 96 * 1024
++	tsProbeRateBytesPerSec = 32 * 1024
++	tsCalibInterval        = 3 * time.Minute
++	tsCalibRetryInit       = 15 * time.Second
++)
++
++type TsubasaOptions struct {
++	Password  string
++	FEC       *bool
++	FECGen    int
++	FECMin    int
++	FECTarget float64
++	Window    string // "auto" (default), "none", or "LO-HI" (IP total bytes)
++	MTU       int
++}
++
++func (o *TsubasaOptions) normalize() (fecOn bool, fecGen, fecMin int, fecTarget float64, win tsWindow, autoCal bool, maxWire int, err error) {
++	fecOn = true
++	if o.FEC != nil {
++		fecOn = *o.FEC
++	}
++	fecGen = o.FECGen
++	if fecGen <= 0 {
++		fecGen = tsDefaultFECGen
++	}
++	if fecGen > fecMaxGenK {
++		fecGen = fecMaxGenK
++	}
++	fecMin = o.FECMin
++	if fecMin <= 0 {
++		fecMin = tsDefaultFECMin
++	}
++	if fecMin > fecGen {
++		fecMin = fecGen
++	}
++	fecTarget = o.FECTarget
++	if fecTarget <= 0 || fecTarget >= 1 {
++		fecTarget = tsDefaultFECTarget
++	}
++	win, autoCal, err = parseTsWindowIPTotal(o.Window)
++	if err != nil {
++		return
++	}
++	maxWire = o.MTU
++	if maxWire <= 0 {
++		maxWire = tsDefaultMTU
++	}
++	if maxWire < 512 {
++		maxWire = 512
++	}
++	return
++}
++
++type tsDeliveredPkt struct {
++	data []byte
++	addr net.Addr
++}
++
++type tsOutPacket struct {
++	path uint8
++	wire []byte
++}
++
++type tsTimeoutErr struct{}
++
++func (tsTimeoutErr) Error() string   { return "i/o timeout" }
++func (tsTimeoutErr) Timeout() bool   { return true }
++func (tsTimeoutErr) Temporary() bool { return true }
++func (tsTimeoutErr) Unwrap() error   { return os.ErrDeadlineExceeded }
++
++type tsDeadlineState struct {
++	mu     sync.Mutex
++	dl     time.Time
++	notify chan struct{}
++}
++
++func newTsDeadlineState() *tsDeadlineState {
++	return &tsDeadlineState{notify: make(chan struct{})}
++}
++
++func (d *tsDeadlineState) set(t time.Time) {
++	d.mu.Lock()
++	d.dl = t
++	close(d.notify)
++	d.notify = make(chan struct{})
++	d.mu.Unlock()
++}
++
++func (d *tsDeadlineState) load() (time.Time, <-chan struct{}) {
++	d.mu.Lock()
++	dl, ch := d.dl, d.notify
++	d.mu.Unlock()
++	return dl, ch
++}
++
++type tsPathSendState struct {
++	open         bool
++	lastProbe    time.Time
++	ackedSent    uint64
++	sent         atomic.Uint64
++	lastSendNs   atomic.Int64
++	unackedSince atomic.Int64
++	seq          atomic.Uint32
++}
++
++type tsPathRecvState struct {
++	high   uint32
++	highAt time.Time
++	pkts   uint64
++	owed   bool
++}
++
++type tsProbeSpec struct {
++	WireSize uint16
++	Count    uint8
++}
++
++type tsSession struct {
++	sid         uint32
++	isClient    bool
++	crypto      *tsCrypto
++	fecOn       bool
++	fecGen      int
++	fecMin      int
++	fecTarget   float64
++	baseMaxWire int
++	maxWire     int
++
++	winMu sync.RWMutex
++	win   tsWindow
++
++	fecMu      sync.Mutex
++	enc        *fecEncoder
++	dec        *fecDecoder
++	redundancy int
++
++	nextMsgID atomic.Uint32
++	reasmMu   sync.Mutex
++	reasm     *tsReassembler
++
++	pathMu   sync.Mutex
++	sendPath [tsMaxPaths]tsPathSendState
++	est      [tsMaxPaths]*tsPathEstimator
++	active   atomic.Value // []uint8
++	turn     atomic.Uint32
++	multi    atomic.Bool
++	lastEval time.Time
++	lastData atomic.Int64
++
++	recvMu   sync.Mutex
++	recvPath [tsMaxPaths]tsPathRecvState
++	replay   [tsMaxPaths]tsReplayWindow
++	epoch    time.Time
++
++	addrMu    sync.RWMutex
++	canonAddr net.Addr
++	pathAddrs [tsMaxPaths]net.Addr
++
++	probeMu   sync.Mutex
++	probeWait map[uint32]chan uint16
++
++	probeRateMu sync.Mutex
++	probeTokens float64
++	probeRateAt time.Time
++
++	hasData    atomic.Bool
++	firstHeard atomic.Bool
++	lastSeenNs atomic.Int64
++}
++
++func newTsSession(sid uint32, isClient bool, c *tsCrypto, fecOn bool, fecGen, fecMin int, fecTarget float64, win tsWindow, maxWire int) *tsSession {
++	now := time.Now()
++	s := &tsSession{
++		sid:         sid,
++		isClient:    isClient,
++		crypto:      c,
++		fecOn:       fecOn,
++		fecGen:      fecGen,
++		fecMin:      fecMin,
++		fecTarget:   fecTarget,
++		baseMaxWire: maxWire,
++		maxWire:     maxWire,
++		win:         win,
++		redundancy:  fecMin,
++		reasm:       newTsReassembler(512),
++		epoch:       now,
++		probeWait:   make(map[uint32]chan uint16),
++		probeTokens: tsProbeRateBurst,
++		probeRateAt: now,
++	}
++	for i := 0; i < tsMaxPaths; i++ {
++		s.est[i] = newTsPathEstimator()
++	}
++	s.sendPath[0].open = true
++	s.active.Store([]uint8{0})
++	if fecOn {
++		s.enc = newFecEncoder()
++		s.dec = newFecDecoder(64)
++	}
++	s.lastSeenNs.Store(now.UnixNano())
++	return s
++}
++
++func (s *tsSession) setWindow(w tsWindow, maxWire int) {
++	s.winMu.Lock()
++	s.win = w
++	if maxWire >= 512 && maxWire <= s.baseMaxWire {
++		s.maxWire = maxWire
++	}
++	s.winMu.Unlock()
++}
++
++func (s *tsSession) getWindow() (tsWindow, int) {
++	s.winMu.RLock()
++	defer s.winMu.RUnlock()
++	return s.win, s.maxWire
++}
++
++func (s *tsSession) allowProbeBytes(n int, now time.Time) bool {
++	s.probeRateMu.Lock()
++	defer s.probeRateMu.Unlock()
++	dt := now.Sub(s.probeRateAt).Seconds()
++	if dt > 0 {
++		s.probeTokens += dt * tsProbeRateBytesPerSec
++		if s.probeTokens > tsProbeRateBurst {
++			s.probeTokens = tsProbeRateBurst
++		}
++	}
++	s.probeRateAt = now
++	if s.probeTokens < float64(n) {
++		return false
++	}
++	s.probeTokens -= float64(n)
++	return true
++}
++
++func (s *tsSession) pickPath() uint8 {
++	a := s.active.Load().([]uint8)
++	if len(a) == 1 {
++		return a[0]
++	}
++	idx := int(s.turn.Add(1)) % len(a)
++	return a[idx]
++}
++
++func (s *tsSession) sealFrame(path uint8, ftype byte, body []byte, padToPlain int) []byte {
++	plainLen := tsFrameHdrLen + len(body)
++	if padToPlain > plainLen {
++		plainLen = padToPlain
++	}
++	plain := make([]byte, plainLen)
++	seq := s.sendPath[path].seq.Add(1)
++	tsEncodeHeader(plain, ftype, s.sid, path, seq)
++	copy(plain[tsFrameHdrLen:], body)
++
++	now := time.Now()
++	s.est[path].onSend(seq, now)
++	if ftype != tsFramePathAck {
++		ps := &s.sendPath[path]
++		ps.sent.Add(1)
++		ns := now.UnixNano()
++		ps.lastSendNs.Store(ns)
++		ps.unackedSince.CompareAndSwap(0, ns)
++	}
++	return s.crypto.seal(plain, nil)
++}
++
++func (s *tsSession) sealDataAndFEC(payload []byte) []tsOutPacket {
++	s.lastData.Store(time.Now().UnixNano())
++	win, maxWire := s.getWindow()
++	chunks := tsPlanChunks(len(payload), s.fecOn, win, maxWire)
++	var msgID uint32
++	if len(chunks) > 1 || chunks[0].frag {
++		msgID = s.nextMsgID.Add(1)
++	}
++
++	if !s.fecOn {
++		out := make([]tsOutPacket, 0, len(chunks))
++		for _, ch := range chunks {
++			p := s.pickPath()
++			seg := payload[ch.off : ch.off+ch.length]
++			if !ch.frag {
++				body := make([]byte, tsDataBodyHdr+len(seg))
++				binary.BigEndian.PutUint16(body[0:2], uint16(len(seg)))
++				copy(body[2:], seg)
++				out = append(out, tsOutPacket{path: p, wire: s.sealFrame(p, tsFrameData, body, ch.padToPlain)})
++			} else {
++				body := make([]byte, tsFragBodyHdr+len(seg))
++				binary.BigEndian.PutUint32(body[0:4], msgID)
++				binary.BigEndian.PutUint16(body[4:6], uint16(ch.off))
++				binary.BigEndian.PutUint16(body[6:8], uint16(len(payload)))
++				binary.BigEndian.PutUint16(body[8:10], uint16(len(seg)))
++				copy(body[10:], seg)
++				out = append(out, tsOutPacket{path: p, wire: s.sealFrame(p, tsFrameFrag, body, ch.padToPlain)})
++			}
++		}
++		return out
++	}
++
++	out := make([]tsOutPacket, 0, len(chunks)+1)
++	s.fecMu.Lock()
++	for _, ch := range chunks {
++		seg := payload[ch.off : ch.off+ch.length]
++		var inner []byte
++		if !ch.frag {
++			inner = make([]byte, tsInnerDataHdr+len(seg))
++			inner[0] = tsInnerData
++			copy(inner[1:], seg)
++		} else {
++			inner = make([]byte, tsInnerFragHdr+len(seg))
++			inner[0] = tsInnerFrag
++			binary.BigEndian.PutUint32(inner[1:5], msgID)
++			binary.BigEndian.PutUint16(inner[5:7], uint16(ch.off))
++			binary.BigEndian.PutUint16(inner[7:9], uint16(len(payload)))
++			copy(inner[9:], seg)
++		}
++		gen, idx := s.enc.addSource(inner)
++		body := make([]byte, tsFecDataHdr+len(inner))
++		binary.BigEndian.PutUint32(body[0:4], gen)
++		body[4] = byte(idx)
++		binary.BigEndian.PutUint16(body[5:7], uint16(len(inner)))
++		copy(body[7:], inner)
++		p := s.pickPath()
++		out = append(out, tsOutPacket{path: p, wire: s.sealFrame(p, tsFrameFecData, body, ch.padToPlain)})
++
++		if s.enc.pending() >= s.fecGen {
++			metas, coded := s.enc.seal(s.redundancy)
++			for i, m := range metas {
++				rb := make([]byte, tsFecRepairHdr+len(coded[i]))
++				binary.BigEndian.PutUint32(rb[0:4], m.Gen)
++				rb[4] = m.K
++				binary.BigEndian.PutUint32(rb[5:9], m.Seed)
++				binary.BigEndian.PutUint16(rb[9:11], m.E)
++				copy(rb[11:], coded[i])
++				rPad := tsPadPlainLen(tsFrameHdrLen+len(rb), win, maxWire)
++				rp := s.pickPath()
++				out = append(out, tsOutPacket{path: rp, wire: s.sealFrame(rp, tsFrameFecRepair, rb, rPad)})
++			}
++		}
++	}
++	s.fecMu.Unlock()
++	return out
++}
++
++func (s *tsSession) flushFEC() []tsOutPacket {
++	if !s.fecOn {
++		return nil
++	}
++	win, maxWire := s.getWindow()
++	s.fecMu.Lock()
++	defer s.fecMu.Unlock()
++	if s.enc.pending() == 0 {
++		return nil
++	}
++	metas, coded := s.enc.seal(s.redundancy)
++	out := make([]tsOutPacket, 0, len(metas))
++	for i, m := range metas {
++		rb := make([]byte, tsFecRepairHdr+len(coded[i]))
++		binary.BigEndian.PutUint32(rb[0:4], m.Gen)
++		rb[4] = m.K
++		binary.BigEndian.PutUint32(rb[5:9], m.Seed)
++		binary.BigEndian.PutUint16(rb[9:11], m.E)
++		copy(rb[11:], coded[i])
++		rPad := tsPadPlainLen(tsFrameHdrLen+len(rb), win, maxWire)
++		p := s.pickPath()
++		out = append(out, tsOutPacket{path: p, wire: s.sealFrame(p, tsFrameFecRepair, rb, rPad)})
++	}
++	return out
++}
++
++func (s *tsSession) deadLocked(i int, now time.Time) bool {
++	ps := &s.sendPath[i]
++	since := ps.unackedSince.Load()
++	return since != 0 && ps.sent.Load()-ps.ackedSent >= tsDeadPackets && now.UnixNano()-since > int64(tsDeadAfter)
++}
++
++func (s *tsSession) evaluatePaths(now time.Time) {
++	if !s.multi.Load() {
++		return
++	}
++	if now.UnixNano()-s.lastData.Load() >= int64(tsBusyFor) {
++		return
++	}
++	s.pathMu.Lock()
++	defer s.pathMu.Unlock()
++	if now.Sub(s.lastEval) < tsEvalInterval {
++		return
++	}
++	s.lastEval = now
++	cur := s.active.Load().([]uint8)
++	var cands []tsCandidate
++	for i := 0; i < tsMaxPaths; i++ {
++		if !s.sendPath[i].open {
++			continue
++		}
++		loss, known := s.est[i].loss()
++		n := s.est[i].samples()
++		cands = append(cands, tsCandidate{
++			id:    uint8(i),
++			loss:  loss,
++			n:     n,
++			known: known && n >= tsJoinSamples,
++			rtt:   s.est[i].getMinRTT(),
++			dead:  s.deadLocked(i, now),
++		})
++	}
++	next := tsChoosePaths(cands, cur)
++	s.active.Store(next)
++}
++
++func (s *tsSession) encodeAcks() []tsOutPacket {
++	now := time.Now()
++	s.recvMu.Lock()
++	type pendingAck struct {
++		path   uint8
++		high   uint32
++		pkts   uint64
++		recvUs uint64
++		holdUs uint32
++	}
++	var list []pendingAck
++	for i := 0; i < tsMaxPaths; i++ {
++		pr := &s.recvPath[i]
++		if !pr.owed {
++			continue
++		}
++		pr.owed = false
++		hold := now.Sub(pr.highAt).Microseconds()
++		if hold < 0 {
++			hold = 0
++		}
++		if hold > 0xFFFFFFFF {
++			hold = 0xFFFFFFFF
++		}
++		recvUs := pr.highAt.Sub(s.epoch).Microseconds()
++		if recvUs < 0 {
++			recvUs = 0
++		}
++		list = append(list, pendingAck{
++			path:   uint8(i),
++			high:   pr.high,
++			pkts:   pr.pkts,
++			recvUs: uint64(recvUs),
++			holdUs: uint32(hold),
++		})
++	}
++	s.recvMu.Unlock()
++
++	if len(list) == 0 {
++		return nil
++	}
++	win, maxWire := s.getWindow()
++	out := make([]tsOutPacket, 0, len(list))
++	for _, a := range list {
++		var body [25]byte
++		body[0] = a.path
++		binary.BigEndian.PutUint32(body[1:5], a.high)
++		binary.BigEndian.PutUint64(body[5:13], a.pkts)
++		binary.BigEndian.PutUint64(body[13:21], a.recvUs)
++		binary.BigEndian.PutUint32(body[21:25], a.holdUs)
++		padTo := tsPadPlainLen(tsFrameHdrLen+25, win, maxWire)
++		out = append(out, tsOutPacket{path: a.path, wire: s.sealFrame(a.path, tsFramePathAck, body[:], padTo)})
++	}
++	return out
++}
++
++func (s *tsSession) pathProbes() []tsOutPacket {
++	if !s.multi.Load() {
++		return nil
++	}
++	now := time.Now()
++	s.evaluatePaths(now)
++	busy := now.UnixNano()-s.lastData.Load() < int64(tsBusyFor)
++	active := s.active.Load().([]uint8)
++
++	var due []uint8
++	s.pathMu.Lock()
++	for i := 0; i < tsMaxPaths; i++ {
++		ps := &s.sendPath[i]
++		if !ps.open {
++			continue
++		}
++		every := tsProbeIdle
++		on := tsIsActive(active, uint8(i))
++		switch {
++		case s.deadLocked(i, now):
++			every = tsProbeDead
++		case busy && !on && s.est[i].samples() < tsJoinSamples:
++			every = tsProbeNew
++		case busy:
++			every = tsProbeBusy
++		}
++		last := ps.lastProbe
++		if on {
++			if t := time.Unix(0, ps.lastSendNs.Load()); t.After(last) {
++				last = t
++			}
++		}
++		if now.Sub(last) >= every {
++			ps.lastProbe = now
++			due = append(due, uint8(i))
++		}
++	}
++	s.pathMu.Unlock()
++
++	if len(due) == 0 {
++		return nil
++	}
++	win, maxWire := s.getWindow()
++	out := make([]tsOutPacket, len(due))
++	padTo := tsPadPlainLen(tsFrameHdrLen, win, maxWire)
++	for i, p := range due {
++		out[i] = tsOutPacket{path: p, wire: s.sealFrame(p, tsFrameKeepalive, nil, padTo)}
++	}
++	return out
++}
++
++func (s *tsSession) encodeFecCfg() (tsOutPacket, bool) {
++	if !s.fecOn {
++		return tsOutPacket{}, false
++	}
++	loss, symbols := s.dec.lossSample()
++	kFloat := s.dec.sourceK()
++	k := s.fecGen
++	if kFloat >= 1 {
++		k = int(kFloat + 0.5)
++	}
++	if k < 1 {
++		k = 1
++	} else if k > fecMaxGenK {
++		k = fecMaxGenK
++	}
++	p := loss
++	if symbols > 0 {
++		p = wilsonUpper(loss, symbols, 1.645)
++	}
++	r := fecRepairsFor(p, k, s.fecTarget, s.fecMin, s.fecGen)
++	if r > 255 {
++		r = 255
++	}
++	lossQ := int(loss*65535.0 + 0.5)
++	if lossQ < 0 {
++		lossQ = 0
++	} else if lossQ > 0xFFFF {
++		lossQ = 0xFFFF
++	}
++	var body [3]byte
++	body[0] = uint8(r)
++	binary.BigEndian.PutUint16(body[1:3], uint16(lossQ))
++	win, maxWire := s.getWindow()
++	padTo := tsPadPlainLen(tsFrameHdrLen+3, win, maxWire)
++	path := s.pickPath()
++	return tsOutPacket{path: path, wire: s.sealFrame(path, tsFrameFecCfg, body[:], padTo)}, true
++}
++
++func (s *tsSession) deliverInner(inner []byte) ([]byte, bool) {
++	if len(inner) == 0 {
++		return nil, false
++	}
++	switch inner[0] {
++	case tsInnerData:
++		cp := make([]byte, len(inner)-1)
++		copy(cp, inner[1:])
++		return cp, true
++	case tsInnerFrag:
++		if len(inner) < tsInnerFragHdr {
++			return nil, false
++		}
++		msgID := binary.BigEndian.Uint32(inner[1:5])
++		off := binary.BigEndian.Uint16(inner[5:7])
++		total := binary.BigEndian.Uint16(inner[7:9])
++		s.reasmMu.Lock()
++		msg, ok := s.reasm.push(msgID, off, total, inner[9:])
++		s.reasmMu.Unlock()
++		return msg, ok
++	default:
++		return nil, false
++	}
++}
++
++func (s *tsSession) handleDecoded(plain []byte, srcAddr net.Addr, sendFn func(path uint8, wire []byte)) [][]byte {
++	if len(plain) < tsFrameHdrLen {
++		return nil
++	}
++	ftype := plain[0]
++	if ftype&0xF0 != tsProtoVersion {
++		return nil
++	}
++	path := plain[5]
++	if path >= tsMaxPaths {
++		return nil
++	}
++	seq := binary.BigEndian.Uint32(plain[6:10])
++	body := plain[tsFrameHdrLen:]
++	now := time.Now()
++
++	// Anti-replay check + per-path receive stats
++	s.recvMu.Lock()
++	if !s.replay[path].accept(seq) {
++		s.recvMu.Unlock()
++		return nil
++	}
++	pr := &s.recvPath[path]
++	if pr.pkts == 0 || int32(seq-pr.high) > 0 {
++		pr.high = seq
++		pr.highAt = now
++	}
++	pr.pkts++
++	if ftype != tsFramePathAck {
++		pr.owed = true
++	}
++	s.recvMu.Unlock()
++
++	s.lastSeenNs.Store(now.UnixNano())
++	s.firstHeard.Store(true)
++
++	if !s.isClient {
++		s.addrMu.Lock()
++		if s.canonAddr == nil {
++			s.canonAddr = srcAddr
++		}
++		s.pathAddrs[path] = srcAddr
++		s.addrMu.Unlock()
++
++		s.pathMu.Lock()
++		wasOpen := s.sendPath[path].open
++		if !wasOpen {
++			s.sendPath[path].open = true
++			if path > 0 {
++				s.multi.Store(true)
++			}
++		}
++		s.pathMu.Unlock()
++	}
++
++	switch ftype {
++	case tsFrameData:
++		if len(body) < tsDataBodyHdr {
++			return nil
++		}
++		plen := int(binary.BigEndian.Uint16(body[0:2]))
++		if 2+plen > len(body) {
++			return nil
++		}
++		s.hasData.Store(true)
++		s.lastData.Store(now.UnixNano())
++		cp := make([]byte, plen)
++		copy(cp, body[2:2+plen])
++		return [][]byte{cp}
++
++	case tsFrameFrag:
++		if len(body) < tsFragBodyHdr {
++			return nil
++		}
++		msgID := binary.BigEndian.Uint32(body[0:4])
++		off := binary.BigEndian.Uint16(body[4:6])
++		total := binary.BigEndian.Uint16(body[6:8])
++		plen := int(binary.BigEndian.Uint16(body[8:10]))
++		if tsFragBodyHdr+plen > len(body) {
++			return nil
++		}
++		s.hasData.Store(true)
++		s.lastData.Store(now.UnixNano())
++		s.reasmMu.Lock()
++		msg, ok := s.reasm.push(msgID, off, total, body[10:10+plen])
++		s.reasmMu.Unlock()
++		if ok {
++			return [][]byte{msg}
++		}
++		return nil
++
++	case tsFrameFecData:
++		if len(body) < tsFecDataHdr {
++			return nil
++		}
++		gen := binary.BigEndian.Uint32(body[0:4])
++		idx := int(body[4])
++		plen := int(binary.BigEndian.Uint16(body[5:7]))
++		if 7+plen > len(body) {
++			return nil
++		}
++		s.hasData.Store(true)
++		s.lastData.Store(now.UnixNano())
++		payload := body[7 : 7+plen]
++		if !s.fecOn {
++			if msg, ok := s.deliverInner(payload); ok {
++				return [][]byte{msg}
++			}
++			return nil
++		}
++		s.fecMu.Lock()
++		recs := s.dec.addSource(gen, idx, payload)
++		s.fecMu.Unlock()
++		var out [][]byte
++		for _, r := range recs {
++			if msg, ok := s.deliverInner(r.Payload); ok {
++				out = append(out, msg)
++			}
++		}
++		return out
++
++	case tsFrameFecRepair:
++		if !s.fecOn || len(body) < tsFecRepairHdr {
++			return nil
++		}
++		gen := binary.BigEndian.Uint32(body[0:4])
++		k := body[4]
++		seed := binary.BigEndian.Uint32(body[5:9])
++		e := binary.BigEndian.Uint16(body[9:11])
++		if 11+int(e) > len(body) {
++			return nil
++		}
++		s.lastData.Store(now.UnixNano())
++		s.fecMu.Lock()
++		recs := s.dec.addRepair(fecRepairMeta{Gen: gen, K: k, Seed: seed, E: e}, body[11:11+int(e)])
++		s.fecMu.Unlock()
++		var out [][]byte
++		for _, r := range recs {
++			if msg, ok := s.deliverInner(r.Payload); ok {
++				out = append(out, msg)
++			}
++		}
++		return out
++
++	case tsFrameFecCfg:
++		if !s.fecOn || len(body) < 3 {
++			return nil
++		}
++		r := int(body[0])
++		if r < s.fecMin {
++			r = s.fecMin
++		} else if r > s.fecGen {
++			r = s.fecGen
++		}
++		s.fecMu.Lock()
++		s.redundancy = r
++		s.fecMu.Unlock()
++
++	case tsFrameProbeReq:
++		if !s.hasData.Load() || len(body) < 5 || sendFn == nil {
++			return nil
++		}
++		round := binary.BigEndian.Uint32(body[0:4])
++		n := int(body[4])
++		if n > 16 || 5+n*3 > len(body) {
++			return nil
++		}
++		for i := 0; i < n; i++ {
++			off := 5 + i*3
++			size := int(binary.BigEndian.Uint16(body[off : off+2]))
++			cnt := int(body[off+2])
++			if size < tsTotalBaseOvh+6 {
++				size = tsTotalBaseOvh + 6
++			}
++			if size > 2048 {
++				size = 2048
++			}
++			if cnt > 4 {
++				cnt = 4
++			}
++			var pb [6]byte
++			binary.BigEndian.PutUint32(pb[0:4], round)
++			binary.BigEndian.PutUint16(pb[4:6], uint16(size))
++			padTo := size - tsWireWrapOvh
++			for j := 0; j < cnt; j++ {
++				if !s.allowProbeBytes(size, now) {
++					return nil
++				}
++				sendFn(path, s.sealFrame(path, tsFrameProbe, pb[:], padTo))
++			}
++		}
++
++	case tsFrameProbe:
++		if len(body) < 6 {
++			return nil
++		}
++		round := binary.BigEndian.Uint32(body[0:4])
++		size := binary.BigEndian.Uint16(body[4:6])
++		s.probeMu.Lock()
++		ch := s.probeWait[round]
++		s.probeMu.Unlock()
++		if ch != nil {
++			select {
++			case ch <- size:
++			default:
++			}
++		}
++
++	case tsFrameShapeCfg:
++		if len(body) < 6 {
++			return nil
++		}
++		lo := int(binary.BigEndian.Uint16(body[0:2]))
++		hi := int(binary.BigEndian.Uint16(body[2:4]))
++		mw := int(binary.BigEndian.Uint16(body[4:6]))
++		s.setWindow(tsWindow{Lo: lo, Hi: hi}, mw)
++
++	case tsFramePathAck:
++		if len(body) < 25 {
++			return nil
++		}
++		ap := body[0]
++		if ap >= tsMaxPaths {
++			return nil
++		}
++		ack := tsAckInfo{
++			AckPath:  ap,
++			HighSeq:  binary.BigEndian.Uint32(body[1:5]),
++			PktsRecv: binary.BigEndian.Uint64(body[5:13]),
++			RecvAtUs: binary.BigEndian.Uint64(body[13:21]),
++			HoldUs:   binary.BigEndian.Uint32(body[21:25]),
++		}
++		s.pathMu.Lock()
++		wasDead := s.deadLocked(int(ap), now)
++		s.pathMu.Unlock()
++		if wasDead {
++			s.est[ap].skipOutage()
++		}
++		s.est[ap].onAck(ack, now)
++		s.pathMu.Lock()
++		ps := &s.sendPath[ap]
++		ps.ackedSent = ps.sent.Load()
++		s.pathMu.Unlock()
++		ps.unackedSince.Store(0)
++		s.evaluatePaths(now)
++	}
++	return nil
++}
++
++// --- Client PacketConn ---
++
++var _ net.PacketConn = (*tsClientPacketConn)(nil)
++
++type tsClientPacketConn struct {
++	conns      []net.PacketConn
++	remoteAddr net.Addr
++	sess       *tsSession
++	autoCal    bool
++
++	recvCh  chan tsDeliveredPkt
++	readDL  *tsDeadlineState
++	closeCh chan struct{}
++	once    sync.Once
++
++	writeMu sync.Mutex
++}
++
++func WrapClientPacketConnTsubasa(conns []net.PacketConn, remoteAddr net.Addr, opts TsubasaOptions) (net.PacketConn, error) {
++	if len(conns) == 0 {
++		return nil, errors.New("tsubasa: at least one UDP socket is required")
++	}
++	if len(conns) > tsMaxPaths {
++		conns = conns[:tsMaxPaths]
++	}
++	cr, err := newTsCrypto(opts.Password)
++	if err != nil {
++		return nil, err
++	}
++	fecOn, fecGen, fecMin, fecTarget, win, autoCal, maxWire, err := opts.normalize()
++	if err != nil {
++		return nil, err
++	}
++	var sb [4]byte
++	_, _ = rand.Read(sb[:])
++	sid := binary.BigEndian.Uint32(sb[:])
++	if sid == 0 {
++		sid = 1
++	}
++
++	sess := newTsSession(sid, true, cr, fecOn, fecGen, fecMin, fecTarget, win, maxWire)
++	for i := 1; i < len(conns); i++ {
++		sess.sendPath[i].open = true
++	}
++	if len(conns) > 1 {
++		sess.multi.Store(true)
++	}
++
++	c := &tsClientPacketConn{
++		conns:      conns,
++		remoteAddr: remoteAddr,
++		sess:       sess,
++		autoCal:    autoCal,
++		recvCh:     make(chan tsDeliveredPkt, 1024),
++		readDL:     newTsDeadlineState(),
++		closeCh:    make(chan struct{}),
++	}
++	for i, conn := range conns {
++		if u, ok := conn.(interface{ SetReadBuffer(int) error }); ok {
++			_ = u.SetReadBuffer(2 * 1024 * 1024)
++		}
++		if u, ok := conn.(interface{ SetWriteBuffer(int) error }); ok {
++			_ = u.SetWriteBuffer(2 * 1024 * 1024)
++		}
++		go c.readLoop(uint8(i), conn)
++	}
++	go c.controlLoop()
++	if autoCal {
++		go c.calibrateLoop()
++	}
++	return c, nil
++}
++
++func (c *tsClientPacketConn) sendOnPath(path uint8, wire []byte) {
++	idx := int(path)
++	if idx < 0 || idx >= len(c.conns) {
++		idx = 0
++	}
++	_, _ = c.conns[idx].WriteTo(wire, c.remoteAddr)
++}
++
++func (c *tsClientPacketConn) readLoop(path uint8, conn net.PacketConn) {
++	buf := make([]byte, 4096)
++	decBuf := make([]byte, 4096)
++	for {
++		n, _, err := conn.ReadFrom(buf)
++		if err != nil {
++			select {
++			case <-c.closeCh:
++				return
++			default:
++				if errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) {
++					return
++				}
++				continue
++			}
++		}
++		plain, ok := c.sess.crypto.open(buf[:n], decBuf)
++		if !ok {
++			continue
++		}
++		pkts := c.sess.handleDecoded(plain, c.remoteAddr, c.sendOnPath)
++		for _, p := range pkts {
++			select {
++			case c.recvCh <- tsDeliveredPkt{data: p, addr: c.remoteAddr}:
++			case <-c.closeCh:
++				return
++			default:
++			}
++		}
++	}
++}
++
++func (c *tsClientPacketConn) controlLoop() {
++	fecTick := time.NewTicker(tsFECFlushInterval)
++	ackTick := time.NewTicker(tsAckInterval)
++	cfgTick := time.NewTicker(tsFecCfgInterval)
++	defer fecTick.Stop()
++	defer ackTick.Stop()
++	defer cfgTick.Stop()
++
++	for {
++		select {
++		case <-c.closeCh:
++			return
++		case <-fecTick.C:
++			for _, pkt := range c.sess.flushFEC() {
++				c.sendOnPath(pkt.path, pkt.wire)
++			}
++			for _, p := range c.sess.pathProbes() {
++				c.sendOnPath(p.path, p.wire)
++			}
++		case <-ackTick.C:
++			for _, a := range c.sess.encodeAcks() {
++				c.sendOnPath(a.path, a.wire)
++			}
++		case <-cfgTick.C:
++			if pkt, ok := c.sess.encodeFecCfg(); ok {
++				c.sendOnPath(pkt.path, pkt.wire)
++			}
++		}
++	}
++}
++
++func (c *tsClientPacketConn) probeWait() time.Duration {
++	w := 600 * time.Millisecond
++	if rtt := c.sess.est[0].getMinRTT(); rtt > 0 && 3*rtt > w {
++		w = 3 * rtt
++	}
++	if w > 2*time.Second {
++		w = 2 * time.Second
++	}
++	return w
++}
++
++func (c *tsClientPacketConn) probeBatch(round uint32, specs []tsProbeSpec, wait time.Duration, stopOnSize uint16) map[uint16]int {
++	ch := make(chan uint16, 64)
++	c.sess.probeMu.Lock()
++	c.sess.probeWait[round] = ch
++	c.sess.probeMu.Unlock()
++	defer func() {
++		c.sess.probeMu.Lock()
++		delete(c.sess.probeWait, round)
++		c.sess.probeMu.Unlock()
++	}()
++
++	body := make([]byte, 5+len(specs)*3)
++	binary.BigEndian.PutUint32(body[0:4], round)
++	body[4] = uint8(len(specs))
++	for i, sp := range specs {
++		off := 5 + i*3
++		binary.BigEndian.PutUint16(body[off:off+2], sp.WireSize)
++		body[off+2] = sp.Count
++	}
++	w := c.sess.sealFrame(0, tsFrameProbeReq, body, 0)
++	c.sendOnPath(0, w)
++
++	counts := make(map[uint16]int)
++	timer := time.NewTimer(wait)
++	defer timer.Stop()
++	for {
++		select {
++		case <-c.closeCh:
++			return counts
++		case sz := <-ch:
++			counts[sz]++
++			if stopOnSize != 0 && sz == stopOnSize {
++				return counts
++			}
++		case <-timer.C:
++			return counts
++		}
++	}
++}
++
++func (c *tsClientPacketConn) probeSizeWithCanary(round *uint32, size uint16, canary uint16) (passed bool, valid bool) {
++	confirmed := false
++	wait := c.probeWait()
++	for attempt := 0; attempt < 5; {
++		*round++
++		specs := []tsProbeSpec{{WireSize: size, Count: 3}}
++		if canary != 0 && size != canary {
++			specs = append([]tsProbeSpec{{WireSize: canary, Count: 3}}, specs...)
++		}
++		res := c.probeBatch(*round, specs, wait, size)
++		if res[size] > 0 {
++			return true, true
++		}
++		if canary != 0 && size != canary && res[canary] > 0 {
++			if confirmed {
++				return false, true
++			}
++			confirmed = true
++			continue
++		}
++		attempt++
++	}
++	return false, false
++}
++
++func (c *tsClientPacketConn) calibrateLoop() {
++	// Wait until handshake has started / peer heard
++	for !c.sess.firstHeard.Load() {
++		select {
++		case <-c.closeCh:
++			return
++		case <-time.After(100 * time.Millisecond):
++		}
++	}
++
++	var round uint32 = 100
++	runCalib := func() bool {
++		baseMax := c.sess.baseMaxWire
++		minWire := tsTotalBaseOvh + 6
++		rawSizes := []int{64, 128, 256, 320, 384, 448, 512, 576, 704, 896, 1152, 1400}
++		sizes := make([]uint16, 0, len(rawSizes))
++		for _, sz := range rawSizes {
++			if sz < minWire {
++				sz = minWire
++			}
++			if sz > baseMax {
++				sz = baseMax
++			}
++			if len(sizes) == 0 || int(sizes[len(sizes)-1]) != sz {
++				sizes = append(sizes, uint16(sz))
++			}
++		}
++		if len(sizes) == 0 {
++			return false
++		}
++
++		// Coarse batch sweep (up to 5 attempts until at least one size passes)
++		passed := make(map[uint16]bool, len(sizes))
++		anyPass := false
++		wait := c.probeWait()
++		for attempt := 0; attempt < 5 && !anyPass; attempt++ {
++			select {
++			case <-c.closeCh:
++				return false
++			default:
++			}
++			round++
++			specs := make([]tsProbeSpec, len(sizes))
++			for i, sz := range sizes {
++				specs[i] = tsProbeSpec{WireSize: sz, Count: 3}
++			}
++			res := c.probeBatch(round, specs, wait, 0)
++			for _, sz := range sizes {
++				if res[sz] > 0 {
++					passed[sz] = true
++					anyPass = true
++				}
++			}
++		}
++		if !anyPass {
++			return false
++		}
++
++		var canary uint16
++		for _, sz := range sizes {
++			if passed[sz] {
++				canary = sz
++				break
++			}
++		}
++		// Confirm any coarse sizes that had no arrivals in the batch round
++		for _, sz := range sizes {
++			if passed[sz] {
++				continue
++			}
++			ok, valid := c.probeSizeWithCanary(&round, sz, canary)
++			if !valid {
++				return false
++			}
++			passed[sz] = ok
++		}
++
++		loIdx := -1
++		for i := 0; i+1 < len(sizes); i++ {
++			if passed[sizes[i]] && !passed[sizes[i+1]] {
++				loIdx = i
++				break
++			}
++		}
++
++		var win tsWindow
++		baseMaxChecked := false
++		baseMaxPassed := false
++		if loIdx != -1 {
++			loL, hiL := int(sizes[loIdx]), int(sizes[loIdx+1])
++			for loL+1 < hiL {
++				mid := (loL + hiL) / 2
++				ok, valid := c.probeSizeWithCanary(&round, uint16(mid), canary)
++				if !valid {
++					return false
++				}
++				if ok {
++					loL = mid
++				} else {
++					hiL = mid
++				}
++			}
++			winLo := hiL
++
++			hiIdx := -1
++			for j := loIdx + 1; j+1 < len(sizes); j++ {
++				if !passed[sizes[j]] && passed[sizes[j+1]] {
++					hiIdx = j
++					break
++				}
++			}
++
++			var winHi int
++			if hiIdx != -1 {
++				loR, hiR := int(sizes[hiIdx]), int(sizes[hiIdx+1])
++				for loR+1 < hiR {
++					mid := (loR + hiR) / 2
++					ok, valid := c.probeSizeWithCanary(&round, uint16(mid), canary)
++					if !valid {
++						return false
++					}
++					if ok {
++						hiR = mid
++					} else {
++						loR = mid
++					}
++				}
++				winHi = loR
++			} else {
++				// Drop persisted through the top coarse size: probe baseMax explicitly instead of assuming it passes
++				ok, valid := c.probeSizeWithCanary(&round, uint16(baseMax), canary)
++				if !valid {
++					return false
++				}
++				baseMaxChecked = true
++				baseMaxPassed = ok
++				if ok {
++					loR, hiR := int(sizes[len(sizes)-1]), baseMax
++					for loR+1 < hiR {
++						mid := (loR + hiR) / 2
++						mok, mvalid := c.probeSizeWithCanary(&round, uint16(mid), canary)
++						if !mvalid {
++							return false
++						}
++						if mok {
++							hiR = mid
++						} else {
++							loR = mid
++						}
++					}
++					winHi = loR
++				} else {
++					winHi = baseMax
++				}
++			}
++			if winHi >= winLo {
++				win = tsWindow{Lo: winLo, Hi: winHi}
++			}
++		}
++
++		// PMTU discovery above the window (or convert pure tail drop into a lower maxWire)
++		maxWire := baseMax
++		if win.active() && win.Hi >= baseMax {
++			if win.Lo-1 >= 512 {
++				maxWire = win.Lo - 1
++				win = tsWindow{}
++			}
++		} else {
++			if !baseMaxChecked {
++				ok, valid := c.probeSizeWithCanary(&round, uint16(baseMax), canary)
++				if !valid {
++					return false
++				}
++				baseMaxPassed = ok
++			}
++			if !baseMaxPassed {
++				floor := int(canary)
++				if win.active() && win.Hi+1 > floor {
++					floor = win.Hi + 1
++				}
++				if floor < baseMax {
++					ok, valid := c.probeSizeWithCanary(&round, uint16(floor), canary)
++					if !valid {
++						return false
++					}
++					if ok {
++						lo, hi := floor, baseMax
++						for lo+1 < hi {
++							mid := (lo + hi) / 2
++							mok, mvalid := c.probeSizeWithCanary(&round, uint16(mid), canary)
++							if !mvalid {
++								return false
++							}
++							if mok {
++								lo = mid
++							} else {
++								hi = mid
++							}
++						}
++						maxWire = lo
++					}
++				}
++			}
++		}
++
++		c.sess.setWindow(win, maxWire)
++		c.sendShapeCfg(win, maxWire)
++		return true
++	}
++
++	retry := tsCalibRetryInit
++	for {
++		wait := tsCalibInterval
++		if runCalib() {
++			retry = tsCalibRetryInit
++		} else {
++			if retry < wait {
++				wait = retry
++			}
++			retry *= 2
++		}
++		select {
++		case <-c.closeCh:
++			return
++		case <-time.After(wait):
++		}
++	}
++}
++
++func (c *tsClientPacketConn) sendShapeCfg(w tsWindow, maxWire int) {
++	var body [6]byte
++	binary.BigEndian.PutUint16(body[0:2], uint16(w.Lo))
++	binary.BigEndian.PutUint16(body[2:4], uint16(w.Hi))
++	binary.BigEndian.PutUint16(body[4:6], uint16(maxWire))
++	padTo := tsPadPlainLen(tsFrameHdrLen+6, w, maxWire)
++	for i := 0; i < 2; i++ {
++		c.sendOnPath(0, c.sess.sealFrame(0, tsFrameShapeCfg, body[:], padTo))
++	}
++}
++
++func tsReadWithDeadline(recvCh <-chan tsDeliveredPkt, closeCh <-chan struct{}, dlState *tsDeadlineState, p []byte) (int, net.Addr, error) {
++	for {
++		dl, changed := dlState.load()
++		var timer *time.Timer
++		var timerCh <-chan time.Time
++		if !dl.IsZero() {
++			rem := time.Until(dl)
++			if rem <= 0 {
++				select {
++				case pkt, ok := <-recvCh:
++					if !ok {
++						return 0, nil, net.ErrClosed
++					}
++					return copy(p, pkt.data), pkt.addr, nil
++				case <-closeCh:
++					return 0, nil, net.ErrClosed
++				default:
++					return 0, nil, tsTimeoutErr{}
++				}
++			}
++			timer = time.NewTimer(rem)
++			timerCh = timer.C
++		}
++		select {
++		case pkt, ok := <-recvCh:
++			if timer != nil {
++				timer.Stop()
++			}
++			if !ok {
++				return 0, nil, net.ErrClosed
++			}
++			return copy(p, pkt.data), pkt.addr, nil
++		case <-closeCh:
++			if timer != nil {
++				timer.Stop()
++			}
++			return 0, nil, net.ErrClosed
++		case <-timerCh:
++			return 0, nil, tsTimeoutErr{}
++		case <-changed:
++			if timer != nil {
++				timer.Stop()
++			}
++		}
++	}
++}
++
++func (c *tsClientPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
++	return tsReadWithDeadline(c.recvCh, c.closeCh, c.readDL, p)
++}
++
++func (c *tsClientPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
++	select {
++	case <-c.closeCh:
++		return 0, net.ErrClosed
++	default:
++	}
++	pkts := c.sess.sealDataAndFEC(p)
++	c.writeMu.Lock()
++	for _, pkt := range pkts {
++		c.sendOnPath(pkt.path, pkt.wire)
++	}
++	c.writeMu.Unlock()
++	return len(p), nil
++}
++
++func (c *tsClientPacketConn) Close() error {
++	var err error
++	c.once.Do(func() {
++		close(c.closeCh)
++		for _, conn := range c.conns {
++			if e := conn.Close(); e != nil && err == nil {
++				err = e
++			}
++		}
++	})
++	return err
++}
++
++func (c *tsClientPacketConn) LocalAddr() net.Addr { return c.conns[0].LocalAddr() }
++func (c *tsClientPacketConn) SetDeadline(t time.Time) error {
++	c.readDL.set(t)
++	return c.SetWriteDeadline(t)
++}
++func (c *tsClientPacketConn) SetReadDeadline(t time.Time) error {
++	c.readDL.set(t)
++	return nil
++}
++func (c *tsClientPacketConn) SetWriteDeadline(t time.Time) error {
++	return c.conns[0].SetWriteDeadline(t)
++}
++
++// --- Server PacketConn ---
++
++var _ net.PacketConn = (*tsServerPacketConn)(nil)
++
++type tsServerPacketConn struct {
++	conn      net.PacketConn
++	crypto    *tsCrypto
++	fecOn     bool
++	fecGen    int
++	fecMin    int
++	fecTarget float64
++	win       tsWindow
++	maxWire   int
++
++	mu       sync.RWMutex
++	sessions map[uint32]*tsSession
++	byCanon  map[string]*tsSession
++
++	recvCh  chan tsDeliveredPkt
++	readDL  *tsDeadlineState
++	closeCh chan struct{}
++	once    sync.Once
++}
++
++func WrapServerPacketConnTsubasa(conn net.PacketConn, opts TsubasaOptions) (net.PacketConn, error) {
++	cr, err := newTsCrypto(opts.Password)
++	if err != nil {
++		return nil, err
++	}
++	fecOn, fecGen, fecMin, fecTarget, win, _, maxWire, err := opts.normalize()
++	if err != nil {
++		return nil, err
++	}
++	if u, ok := conn.(interface{ SetReadBuffer(int) error }); ok {
++		_ = u.SetReadBuffer(4 * 1024 * 1024)
++	}
++	if u, ok := conn.(interface{ SetWriteBuffer(int) error }); ok {
++		_ = u.SetWriteBuffer(4 * 1024 * 1024)
++	}
++	s := &tsServerPacketConn{
++		conn:      conn,
++		crypto:    cr,
++		fecOn:     fecOn,
++		fecGen:    fecGen,
++		fecMin:    fecMin,
++		fecTarget: fecTarget,
++		win:       win,
++		maxWire:   maxWire,
++		sessions:  make(map[uint32]*tsSession),
++		byCanon:   make(map[string]*tsSession),
++		recvCh:    make(chan tsDeliveredPkt, 2048),
++		readDL:    newTsDeadlineState(),
++		closeCh:   make(chan struct{}),
++	}
++	go s.readLoop()
++	go s.controlLoop()
++	return s, nil
++}
++
++func (s *tsServerPacketConn) sendSessionPath(sess *tsSession, path uint8, wire []byte) {
++	sess.addrMu.RLock()
++	dst := sess.pathAddrs[path]
++	if dst == nil {
++		dst = sess.canonAddr
++	}
++	sess.addrMu.RUnlock()
++	if dst != nil {
++		_, _ = s.conn.WriteTo(wire, dst)
++	}
++}
++
++func (s *tsServerPacketConn) readLoop() {
++	buf := make([]byte, 4096)
++	decBuf := make([]byte, 4096)
++	for {
++		n, srcAddr, err := s.conn.ReadFrom(buf)
++		if err != nil {
++			select {
++			case <-s.closeCh:
++				return
++			default:
++				if errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) {
++					return
++				}
++				continue
++			}
++		}
++		plain, ok := s.crypto.open(buf[:n], decBuf)
++		if !ok || len(plain) < tsFrameHdrLen {
++			continue
++		}
++		sid := binary.BigEndian.Uint32(plain[1:5])
++		if sid == 0 {
++			continue
++		}
++		s.mu.RLock()
++		sess := s.sessions[sid]
++		s.mu.RUnlock()
++		if sess == nil {
++			s.mu.Lock()
++			sess = s.sessions[sid]
++			if sess == nil {
++				if len(s.sessions) >= tsMaxServerSessions {
++					s.mu.Unlock()
++					continue
++				}
++				sess = newTsSession(sid, false, s.crypto, s.fecOn, s.fecGen, s.fecMin, s.fecTarget, s.win, s.maxWire)
++				sess.canonAddr = srcAddr
++				s.sessions[sid] = sess
++				s.byCanon[srcAddr.String()] = sess
++			}
++			s.mu.Unlock()
++		}
++
++		pkts := sess.handleDecoded(plain, srcAddr, func(path uint8, wire []byte) {
++			s.sendSessionPath(sess, path, wire)
++		})
++		sess.addrMu.RLock()
++		canon := sess.canonAddr
++		sess.addrMu.RUnlock()
++		for _, p := range pkts {
++			select {
++			case s.recvCh <- tsDeliveredPkt{data: p, addr: canon}:
++			case <-s.closeCh:
++				return
++			default:
++			}
++		}
++	}
++}
++
++func (s *tsServerPacketConn) controlLoop() {
++	fecTick := time.NewTicker(tsFECFlushInterval)
++	ackTick := time.NewTicker(tsAckInterval)
++	cfgTick := time.NewTicker(tsFecCfgInterval)
++	gcTick := time.NewTicker(30 * time.Second)
++	defer fecTick.Stop()
++	defer ackTick.Stop()
++	defer cfgTick.Stop()
++	defer gcTick.Stop()
++
++	snapshot := func() []*tsSession {
++		s.mu.RLock()
++		list := make([]*tsSession, 0, len(s.sessions))
++		for _, sess := range s.sessions {
++			list = append(list, sess)
++		}
++		s.mu.RUnlock()
++		return list
++	}
++
++	for {
++		select {
++		case <-s.closeCh:
++			return
++		case <-fecTick.C:
++			for _, sess := range snapshot() {
++				for _, pkt := range sess.flushFEC() {
++					s.sendSessionPath(sess, pkt.path, pkt.wire)
++				}
++				for _, p := range sess.pathProbes() {
++					s.sendSessionPath(sess, p.path, p.wire)
++				}
++			}
++		case <-ackTick.C:
++			for _, sess := range snapshot() {
++				for _, a := range sess.encodeAcks() {
++					s.sendSessionPath(sess, a.path, a.wire)
++				}
++			}
++		case <-cfgTick.C:
++			for _, sess := range snapshot() {
++				if pkt, ok := sess.encodeFecCfg(); ok {
++					s.sendSessionPath(sess, pkt.path, pkt.wire)
++				}
++			}
++		case <-gcTick.C:
++			cutoff := time.Now().Add(-5 * time.Minute).UnixNano()
++			s.mu.Lock()
++			for sid, sess := range s.sessions {
++				if sess.lastSeenNs.Load() < cutoff {
++					sess.addrMu.RLock()
++					canon := sess.canonAddr
++					sess.addrMu.RUnlock()
++					if canon != nil {
++						key := canon.String()
++						if s.byCanon[key] == sess {
++							delete(s.byCanon, key)
++						}
++					}
++					delete(s.sessions, sid)
++				}
++			}
++			s.mu.Unlock()
++		}
++	}
++}
++
++func (s *tsServerPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
++	return tsReadWithDeadline(s.recvCh, s.closeCh, s.readDL, p)
++}
++
++func (s *tsServerPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
++	select {
++	case <-s.closeCh:
++		return 0, net.ErrClosed
++	default:
++	}
++	s.mu.RLock()
++	sess := s.byCanon[addr.String()]
++	s.mu.RUnlock()
++	if sess == nil {
++		return len(p), nil
++	}
++	pkts := sess.sealDataAndFEC(p)
++	for _, pkt := range pkts {
++		s.sendSessionPath(sess, pkt.path, pkt.wire)
++	}
++	return len(p), nil
++}
++
++func (s *tsServerPacketConn) Close() error {
++	var err error
++	s.once.Do(func() {
++		close(s.closeCh)
++		err = s.conn.Close()
++	})
++	return err
++}
++
++func (s *tsServerPacketConn) LocalAddr() net.Addr { return s.conn.LocalAddr() }
++func (s *tsServerPacketConn) SetDeadline(t time.Time) error {
++	s.readDL.set(t)
++	return s.SetWriteDeadline(t)
++}
++func (s *tsServerPacketConn) SetReadDeadline(t time.Time) error {
++	s.readDL.set(t)
++	return nil
++}
++func (s *tsServerPacketConn) SetWriteDeadline(t time.Time) error {
++	return s.conn.SetWriteDeadline(t)
++}
+diff --git a/transport/hysteria/tsubasa/fec.go b/transport/hysteria/tsubasa/fec.go
+new file mode 100644
+index 0000000..691215d
+--- /dev/null
++++ b/transport/hysteria/tsubasa/fec.go
+@@ -0,0 +1,598 @@
++package tsubasa
++
++import (
++	"encoding/binary"
++	"math"
++	"sync"
++	"time"
++)
++
++// GF(256) arithmetic with primitive polynomial x^8 + x^4 + x^3 + x^2 + 1 (0x11D).
++var (
++	gfExp [512]byte
++	gfLog [256]byte
++)
++
++func init() {
++	x := 1
++	for i := 0; i < 255; i++ {
++		gfExp[i] = byte(x)
++		gfLog[x] = byte(i)
++		x <<= 1
++		if x&0x100 != 0 {
++			x ^= 0x11d
++		}
++	}
++	for i := 255; i < 512; i++ {
++		gfExp[i] = gfExp[i-255]
++	}
++}
++
++func gfMul(a, b byte) byte {
++	if a == 0 || b == 0 {
++		return 0
++	}
++	return gfExp[int(gfLog[a])+int(gfLog[b])]
++}
++
++func gfInv(a byte) byte {
++	if a == 0 {
++		panic("obfs/tsubasa: gfInv(0)")
++	}
++	return gfExp[255-int(gfLog[a])]
++}
++
++func gfAddMul(dst, src []byte, c byte) {
++	if c == 0 {
++		return
++	}
++	if c == 1 {
++		for i := range dst {
++			dst[i] ^= src[i]
++		}
++		return
++	}
++	logC := int(gfLog[c])
++	for i, s := range src {
++		if s != 0 {
++			dst[i] ^= gfExp[int(gfLog[s])+logC]
++		}
++	}
++}
++
++func gfScale(dst []byte, c byte) {
++	if c == 1 {
++		return
++	}
++	if c == 0 {
++		for i := range dst {
++			dst[i] = 0
++		}
++		return
++	}
++	logC := int(gfLog[c])
++	for i, v := range dst {
++		if v != 0 {
++			dst[i] = gfExp[int(gfLog[v])+logC]
++		}
++	}
++}
++
++func genCoeffs(seed uint32, k int) []byte {
++	s := (uint64(seed) << 1) | 1
++	out := make([]byte, k)
++	for i := 0; i < k; i++ {
++		s ^= s << 13
++		s ^= s >> 7
++		s ^= s << 17
++		c := byte(s)
++		if c == 0 {
++			c = 1
++		}
++		out[i] = c
++	}
++	return out
++}
++
++func solveLinear(a, rhs [][]byte, k, e int) [][]byte {
++	m := len(a)
++	if m < k {
++		return nil
++	}
++	rows := make([][]byte, m)
++	vals := make([][]byte, m)
++	for i := 0; i < m; i++ {
++		rows[i] = make([]byte, k)
++		copy(rows[i], a[i])
++		vals[i] = make([]byte, e)
++		copy(vals[i], rhs[i])
++	}
++
++	pivRow := 0
++	for col := 0; col < k && pivRow < m; col++ {
++		sel := -1
++		for r := pivRow; r < m; r++ {
++			if rows[r][col] != 0 {
++				sel = r
++				break
++			}
++		}
++		if sel < 0 {
++			return nil
++		}
++		rows[pivRow], rows[sel] = rows[sel], rows[pivRow]
++		vals[pivRow], vals[sel] = vals[sel], vals[pivRow]
++
++		inv := gfInv(rows[pivRow][col])
++		gfScale(rows[pivRow], inv)
++		gfScale(vals[pivRow], inv)
++
++		for r := 0; r < m; r++ {
++			if r == pivRow || rows[r][col] == 0 {
++				continue
++			}
++			f := rows[r][col]
++			gfAddMul(rows[r], rows[pivRow], f)
++			gfAddMul(vals[r], vals[pivRow], f)
++		}
++		pivRow++
++	}
++	if pivRow < k {
++		return nil
++	}
++	return vals[:k]
++}
++
++const (
++	fecSymLenHdr = 2
++	fecMaxGenK   = 64
++	fecMaxSymE   = 2048
++	fecLateGrace = 150 * time.Millisecond
++)
++
++type fecRepairMeta struct {
++	Gen  uint32
++	K    uint8
++	E    uint16
++	Seed uint32
++}
++
++type fecRecovered struct {
++	Gen           uint32
++	Idx           int
++	Payload       []byte
++	Reconstructed bool
++}
++
++type fecEncoder struct {
++	gen uint32
++	cur [][]byte
++}
++
++func newFecEncoder() *fecEncoder {
++	return &fecEncoder{}
++}
++
++func (e *fecEncoder) pending() int {
++	return len(e.cur)
++}
++
++func (e *fecEncoder) addSource(payload []byte) (gen uint32, idx int) {
++	gen, idx = e.gen, len(e.cur)
++	cp := make([]byte, len(payload))
++	copy(cp, payload)
++	e.cur = append(e.cur, cp)
++	return gen, idx
++}
++
++func (e *fecEncoder) seal(n int) (metas []fecRepairMeta, coded [][]byte) {
++	k := len(e.cur)
++	if k == 0 {
++		return nil, nil
++	}
++	if n < 0 {
++		n = 0
++	}
++	E := 0
++	for _, s := range e.cur {
++		if l := len(s) + fecSymLenHdr; l > E {
++			E = l
++		}
++	}
++	if n > 0 {
++		tmp := make([]byte, E)
++		for r := 0; r < n; r++ {
++			seed := e.gen*2654435761 + uint32(r)*40503 + 1
++			c := make([]byte, E)
++			coeffs := genCoeffs(seed, k)
++			for i, s := range e.cur {
++				for j := range tmp {
++					tmp[j] = 0
++				}
++				binary.BigEndian.PutUint16(tmp[0:fecSymLenHdr], uint16(len(s)))
++				copy(tmp[fecSymLenHdr:], s)
++				gfAddMul(c, tmp, coeffs[i])
++			}
++			metas = append(metas, fecRepairMeta{
++				Gen:  e.gen,
++				K:    uint8(k),
++				E:    uint16(E),
++				Seed: seed,
++			})
++			coded = append(coded, c)
++		}
++	}
++	e.cur = e.cur[:0]
++	e.gen++
++	return metas, coded
++}
++
++type fecRepairRow struct {
++	seed  uint32
++	coded []byte
++}
++
++type fecGenState struct {
++	k, e      int
++	known     bool
++	have      map[int][]byte
++	repairs   []fecRepairRow
++	repairIDs map[uint32]struct{}
++	delivered map[int]bool
++	solved    bool
++	counted   bool
++	arrived   int
++	seenMask  uint64
++	solvedAt  time.Time
++}
++
++func (gs *fecGenState) arrive(idx int) {
++	if idx < 0 || idx >= 64 {
++		return
++	}
++	bit := uint64(1) << uint(idx)
++	if gs.seenMask&bit == 0 {
++		gs.seenMask |= bit
++		gs.arrived++
++	}
++}
++
++type fecRetiredGen struct {
++	delivered map[int]bool
++}
++
++type fecDecoder struct {
++	gens        map[uint32]*fecGenState
++	order       []uint32
++	maxGens     int
++	retired     map[uint32]*fecRetiredGen
++	retiredList []uint32
++	rebuilt     []*fecGenState
++
++	lmu      sync.Mutex
++	lossExp  int
++	lossRcv  int
++	avgK     float64
++	avgK2    float64
++	nowFn    func() time.Time
++}
++
++func newFecDecoder(maxGens int) *fecDecoder {
++	if maxGens <= 0 {
++		maxGens = 64
++	}
++	return &fecDecoder{
++		gens:    make(map[uint32]*fecGenState),
++		maxGens: maxGens,
++		retired: make(map[uint32]*fecRetiredGen),
++		nowFn:   time.Now,
++	}
++}
++
++func (d *fecDecoder) sweep(now time.Time) {
++	for len(d.rebuilt) > 0 && now.Sub(d.rebuilt[0].solvedAt) >= fecLateGrace {
++		d.finalize(d.rebuilt[0])
++		d.rebuilt[0] = nil
++		d.rebuilt = d.rebuilt[1:]
++	}
++}
++
++func (d *fecDecoder) finalize(gs *fecGenState) {
++	if gs.counted {
++		return
++	}
++	gs.counted = true
++	d.lmu.Lock()
++	defer d.lmu.Unlock()
++	if !gs.known {
++		if k := int(d.avgK + 0.5); k > 0 {
++			charge := k
++			if gs.arrived > charge {
++				charge = gs.arrived
++			}
++			d.lossExp += charge
++			d.lossRcv += gs.arrived
++			d.decayLocked()
++		}
++		return
++	}
++	d.lossExp += gs.k
++	arrived := gs.arrived
++	if arrived > gs.k {
++		arrived = gs.k
++	}
++	d.lossRcv += arrived
++	d.decayLocked()
++}
++
++func (d *fecDecoder) decayLocked() {
++	if d.lossExp > 4096 {
++		d.lossExp /= 2
++		d.lossRcv /= 2
++	}
++}
++
++func (d *fecDecoder) observeK(k int) {
++	kf := float64(k)
++	d.lmu.Lock()
++	if d.avgK == 0 {
++		d.avgK, d.avgK2 = kf, kf*kf
++	} else {
++		d.avgK += (kf - d.avgK) / 64.0
++		d.avgK2 += (kf*kf - d.avgK2) / 64.0
++	}
++	d.lmu.Unlock()
++}
++
++func (d *fecDecoder) lossSample() (loss float64, symbols int) {
++	d.lmu.Lock()
++	defer d.lmu.Unlock()
++	if d.lossExp == 0 {
++		return 0, 0
++	}
++	l := 1.0 - float64(d.lossRcv)/float64(d.lossExp)
++	if l < 0 {
++		l = 0
++	}
++	return l, d.lossExp
++}
++
++func (d *fecDecoder) sourceK() float64 {
++	d.lmu.Lock()
++	defer d.lmu.Unlock()
++	if d.avgK == 0 {
++		return 0
++	}
++	return d.avgK2 / d.avgK
++}
++
++func (d *fecDecoder) getGen(g uint32) *fecGenState {
++	if gs := d.gens[g]; gs != nil {
++		return gs
++	}
++	if _, gone := d.retired[g]; gone {
++		return nil
++	}
++	gs := &fecGenState{
++		have:      make(map[int][]byte),
++		repairIDs: make(map[uint32]struct{}),
++		delivered: make(map[int]bool),
++	}
++	d.gens[g] = gs
++	d.order = append(d.order, g)
++	for len(d.order) > d.maxGens {
++		old := d.order[0]
++		d.order = d.order[1:]
++		oldGs := d.gens[old]
++		if oldGs != nil {
++			d.finalize(oldGs)
++			delete(d.gens, old)
++			d.retired[old] = &fecRetiredGen{delivered: oldGs.delivered}
++		} else {
++			d.retired[old] = &fecRetiredGen{}
++		}
++		d.retiredList = append(d.retiredList, old)
++		if len(d.retiredList) > 4*d.maxGens {
++			delete(d.retired, d.retiredList[0])
++			d.retiredList = d.retiredList[1:]
++		}
++	}
++	return gs
++}
++
++func (d *fecDecoder) addSource(gen uint32, idx int, payload []byte) []fecRecovered {
++	if idx < 0 || idx >= fecMaxGenK {
++		return nil
++	}
++	now := d.nowFn()
++	d.sweep(now)
++	gs := d.getGen(gen)
++	if gs == nil {
++		if rg := d.retired[gen]; rg != nil && rg.delivered != nil && !rg.delivered[idx] {
++			rg.delivered[idx] = true
++			cp := make([]byte, len(payload))
++			copy(cp, payload)
++			return []fecRecovered{{Gen: gen, Idx: idx, Payload: cp}}
++		}
++		return nil
++	}
++	if gs.known && idx >= gs.k {
++		return nil
++	}
++	if gs.solved {
++		gs.arrive(idx)
++		return nil
++	}
++	var out []fecRecovered
++	if !gs.delivered[idx] {
++		gs.arrive(idx)
++		cp := make([]byte, len(payload))
++		copy(cp, payload)
++		gs.have[idx] = cp
++		gs.delivered[idx] = true
++		cpOut := make([]byte, len(payload))
++		copy(cpOut, payload)
++		out = append(out, fecRecovered{Gen: gen, Idx: idx, Payload: cpOut})
++	}
++	return append(out, d.trySolve(gen, gs, now)...)
++}
++
++func (d *fecDecoder) addRepair(m fecRepairMeta, coded []byte) []fecRecovered {
++	k, e := int(m.K), int(m.E)
++	if k <= 0 || k > fecMaxGenK || e <= 0 || e > fecMaxSymE || len(coded) != e {
++		return nil
++	}
++	now := d.nowFn()
++	d.sweep(now)
++	gs := d.getGen(m.Gen)
++	if gs == nil || gs.solved {
++		return nil
++	}
++	if gs.known && (k != gs.k || e != gs.e) {
++		return nil
++	}
++	if _, dup := gs.repairIDs[m.Seed]; dup {
++		return nil
++	}
++	if len(gs.repairs) >= k+8 {
++		return nil
++	}
++	if !gs.known {
++		d.observeK(k)
++	}
++	gs.known, gs.k, gs.e = true, k, e
++	for i := range gs.have {
++		if i >= gs.k {
++			delete(gs.have, i)
++		}
++	}
++	gs.repairIDs[m.Seed] = struct{}{}
++	cp := make([]byte, len(coded))
++	copy(cp, coded)
++	gs.repairs = append(gs.repairs, fecRepairRow{seed: m.Seed, coded: cp})
++	return d.trySolve(m.Gen, gs, now)
++}
++
++func (d *fecDecoder) trySolve(gen uint32, gs *fecGenState, now time.Time) []fecRecovered {
++	if !gs.known || gs.solved {
++		return nil
++	}
++	if len(gs.have) >= gs.k {
++		gs.solved = true
++		d.finalize(gs)
++		gs.have = nil
++		gs.repairs = nil
++		return nil
++	}
++	if len(gs.have)+len(gs.repairs) < gs.k {
++		return nil
++	}
++	var rows, rhs [][]byte
++	for idx, payload := range gs.have {
++		if idx >= gs.k {
++			continue
++		}
++		row := make([]byte, gs.k)
++		row[idx] = 1
++		sym := make([]byte, gs.e)
++		binary.BigEndian.PutUint16(sym[0:fecSymLenHdr], uint16(len(payload)))
++		copy(sym[fecSymLenHdr:], payload)
++		rows = append(rows, row)
++		rhs = append(rhs, sym)
++	}
++	for _, rp := range gs.repairs {
++		rows = append(rows, genCoeffs(rp.seed, gs.k))
++		rhs = append(rhs, rp.coded)
++	}
++	sol := solveLinear(rows, rhs, gs.k, gs.e)
++	if sol == nil {
++		return nil
++	}
++	gs.solved = true
++	gs.solvedAt = now
++	d.rebuilt = append(d.rebuilt, gs)
++
++	var out []fecRecovered
++	for i := 0; i < gs.k; i++ {
++		if gs.delivered[i] {
++			continue
++		}
++		if len(sol[i]) < fecSymLenHdr {
++			continue
++		}
++		n := int(binary.BigEndian.Uint16(sol[i][0:fecSymLenHdr]))
++		if n > len(sol[i])-fecSymLenHdr {
++			continue
++		}
++		gs.delivered[i] = true
++		p := make([]byte, n)
++		copy(p, sol[i][fecSymLenHdr:fecSymLenHdr+n])
++		out = append(out, fecRecovered{Gen: gen, Idx: i, Payload: p, Reconstructed: true})
++	}
++	gs.have = nil
++	gs.repairs = nil
++	return out
++}
++
++func fecResidualLoss(p float64, k, r int) float64 {
++	if k <= 0 || p <= 0 {
++		return 0
++	}
++	if r < 0 {
++		r = 0
++	}
++	if p >= 1 {
++		return 1
++	}
++	n := k + r
++	lp, lq := math.Log(p), math.Log1p(-p)
++	lgN, _ := math.Lgamma(float64(n + 1))
++	s := 0.0
++	for j := r + 1; j <= n; j++ {
++		lgJ, _ := math.Lgamma(float64(j + 1))
++		lgR, _ := math.Lgamma(float64(n - j + 1))
++		s += math.Exp(lgN-lgJ-lgR+float64(j)*lp+float64(n-j)*lq) * float64(j)
++	}
++	return s / float64(n)
++}
++
++func fecRepairsFor(p float64, k int, target float64, minR, maxR int) int {
++	if maxR < 0 {
++		maxR = 0
++	}
++	if minR > maxR {
++		minR = maxR
++	}
++	if minR < 0 {
++		minR = 0
++	}
++	lo, hi := minR, maxR
++	for lo < hi {
++		mid := lo + (hi-lo)/2
++		if fecResidualLoss(p, k, mid) <= target {
++			hi = mid
++		} else {
++			lo = mid + 1
++		}
++	}
++	return lo
++}
++
++func wilsonUpper(p float64, n int, z float64) float64 {
++	if n <= 0 {
++		return p
++	}
++	if p < 0 {
++		p = 0
++	} else if p > 1 {
++		p = 1
++	}
++	nf, z2 := float64(n), z*z
++	centre := p + z2/(2*nf)
++	margin := z * math.Sqrt(p*(1-p)/nf+z2/(4*nf*nf))
++	u := (centre + margin) / (1 + z2/nf)
++	if u > 1 {
++		u = 1
++	}
++	return u
++}
+diff --git a/transport/hysteria/tsubasa/proto.go b/transport/hysteria/tsubasa/proto.go
+new file mode 100644
+index 0000000..ebee02e
+--- /dev/null
++++ b/transport/hysteria/tsubasa/proto.go
+@@ -0,0 +1,543 @@
++package tsubasa
++
++import (
++	"crypto/aes"
++	"crypto/cipher"
++	"crypto/rand"
++	"crypto/sha256"
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"math"
++	"sort"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++)
++
++const (
++	tsWireNonceLen  = 12
++	tsWireTagLen    = 16
++	tsWireWrapOvh   = tsWireNonceLen + tsWireTagLen // 28B outer AEAD wrapper (12B nonce + 16B GCM tag)
++	tsFrameHdrLen   = 10                            // ver_type(1) + sid(4) + path(1) + seq(4)
++	tsTotalBaseOvh  = tsWireWrapOvh + tsFrameHdrLen // 38B
++	tsFECMTUReserve = 6                             // repair wire (49+2+len(inner)) - fecData wire (45+len(inner))
++
++	tsDataBodyHdr  = 2  // len(2)
++	tsFragBodyHdr  = 10 // msgID(4) + off(2) + total(2) + len(2)
++	tsFecDataHdr   = 7  // gen(4) + idx(1) + len(2)
++	tsFecRepairHdr = 11 // gen(4) + k(1) + seed(4) + E(2)
++	tsInnerDataHdr = 1  // innerType(1)
++	tsInnerFragHdr = 9  // innerType(1) + msgID(4) + off(2) + total(2)
++
++	tsProtoVersion = 0x20
++
++	tsFrameData      = 0x21
++	tsFrameFrag      = 0x22
++	tsFrameFecData   = 0x23
++	tsFrameFecRepair = 0x24
++	tsFrameFecCfg    = 0x25
++	tsFrameProbeReq  = 0x26
++	tsFrameProbe     = 0x27
++	tsFrameShapeCfg  = 0x28
++	tsFramePathAck   = 0x29
++	tsFrameKeepalive = 0x2A
++
++	tsInnerData = 0x01
++	tsInnerFrag = 0x02
++
++	tsMaxPaths = 16
++)
++
++type tsCrypto struct {
++	aead cipher.AEAD
++}
++
++func newTsCrypto(password string) (*tsCrypto, error) {
++	if len(password) == 0 {
++		return nil, errors.New("tsubasa: obfs password is required")
++	}
++	key := sha256.Sum256([]byte("hy2-tsubasa-v2-aead|" + password))
++	block, err := aes.NewCipher(key[:])
++	if err != nil {
++		return nil, err
++	}
++	aead, err := cipher.NewGCM(block)
++	if err != nil {
++		return nil, err
++	}
++	return &tsCrypto{aead: aead}, nil
++}
++
++func (c *tsCrypto) seal(plain, dst []byte) []byte {
++	total := tsWireWrapOvh + len(plain)
++	if cap(dst) < total {
++		dst = make([]byte, tsWireNonceLen, total)
++	} else {
++		dst = dst[:tsWireNonceLen]
++	}
++	_, _ = rand.Read(dst)
++	return c.aead.Seal(dst, dst, plain, nil)
++}
++
++func (c *tsCrypto) open(wire, dst []byte) ([]byte, bool) {
++	if len(wire) < tsWireWrapOvh+tsFrameHdrLen {
++		return nil, false
++	}
++	plain, err := c.aead.Open(dst[:0], wire[:tsWireNonceLen], wire[tsWireNonceLen:], nil)
++	if err != nil || len(plain) < tsFrameHdrLen {
++		return nil, false
++	}
++	return plain, true
++}
++
++const (
++	tsReplayWords = 64
++	tsReplaySize  = tsReplayWords * 64
++)
++
++type tsReplayWindow struct {
++	init bool
++	high uint32
++	bits [tsReplayWords]uint64
++}
++
++func (w *tsReplayWindow) accept(seq uint32) bool {
++	if !w.init {
++		w.init = true
++		w.high = seq
++		w.bits[0] = 1
++		return true
++	}
++	diff := int32(seq - w.high)
++	if diff > 0 {
++		shift := uint32(diff)
++		if shift >= tsReplaySize {
++			for i := range w.bits {
++				w.bits[i] = 0
++			}
++		} else {
++			wordShift := shift / 64
++			bitShift := shift % 64
++			if wordShift > 0 {
++				for i := tsReplayWords - 1; i >= int(wordShift); i-- {
++					w.bits[i] = w.bits[i-int(wordShift)]
++				}
++				for i := 0; i < int(wordShift); i++ {
++					w.bits[i] = 0
++				}
++			}
++			if bitShift > 0 {
++				for i := tsReplayWords - 1; i > 0; i-- {
++					w.bits[i] = (w.bits[i] << bitShift) | (w.bits[i-1] >> (64 - bitShift))
++				}
++				w.bits[0] <<= bitShift
++			}
++		}
++		w.bits[0] |= 1
++		w.high = seq
++		return true
++	}
++	age := uint32(-diff)
++	if age >= tsReplaySize {
++		return false
++	}
++	word := age / 64
++	mask := uint64(1) << (age % 64)
++	if w.bits[word]&mask != 0 {
++		return false
++	}
++	w.bits[word] |= mask
++	return true
++}
++
++type tsWindow struct {
++	Lo, Hi int // UDP payload bytes (wire bytes)
++}
++
++func (w tsWindow) active() bool {
++	return w.Hi >= w.Lo && w.Hi > 0
++}
++
++func parseTsWindowIPTotal(s string) (tsWindow, bool, error) {
++	s = strings.TrimSpace(strings.ToLower(s))
++	if s == "" || s == "auto" {
++		return tsWindow{}, true, nil
++	}
++	if s == "none" || s == "off" {
++		return tsWindow{}, false, nil
++	}
++	parts := strings.Split(s, "-")
++	if len(parts) != 2 {
++		return tsWindow{}, false, fmt.Errorf("tsubasa: invalid window %q (want auto|none|LO-HI)", s)
++	}
++	loIP, err := strconv.Atoi(strings.TrimSpace(parts[0]))
++	if err != nil {
++		return tsWindow{}, false, err
++	}
++	hiIP, err := strconv.Atoi(strings.TrimSpace(parts[1]))
++	if err != nil {
++		return tsWindow{}, false, err
++	}
++	lo := loIP - 28
++	hi := hiIP - 28
++	if lo < 1 || hi < lo {
++		return tsWindow{}, false, fmt.Errorf("tsubasa: invalid IP-total window %q", s)
++	}
++	return tsWindow{Lo: lo, Hi: hi}, false, nil
++}
++
++func tsPadPlainLen(plainLen int, win tsWindow, maxWire int) int {
++	wire := tsWireWrapOvh + plainLen
++	if win.active() && wire >= win.Lo && wire <= win.Hi && win.Hi+1 <= maxWire {
++		return win.Hi + 1 - tsWireWrapOvh
++	}
++	return plainLen
++}
++
++type tsChunk struct {
++	off, length int
++	frag        bool
++	padToPlain  int
++}
++
++func tsPlanChunks(appLen int, fecOn bool, win tsWindow, maxWire int) []tsChunk {
++	dataOvh := tsTotalBaseOvh + tsDataBodyHdr
++	fragOvh := tsTotalBaseOvh + tsFragBodyHdr
++	effMaxWire := maxWire
++	repairMargin := 0
++	if fecOn {
++		dataOvh = tsTotalBaseOvh + tsFecDataHdr + tsInnerDataHdr
++		fragOvh = tsTotalBaseOvh + tsFecDataHdr + tsInnerFragHdr
++		effMaxWire = maxWire - tsFECMTUReserve
++		repairMargin = tsFECMTUReserve
++	}
++
++	wire := dataOvh + appLen
++	inWin := win.active() && wire >= win.Lo && wire <= win.Hi
++	windowHitsMTU := win.active() && win.Hi+1 > effMaxWire
++	repairBlockedAtMTU := fecOn && windowHitsMTU && wire+repairMargin >= win.Lo
++
++	if wire <= effMaxWire && !inWin && !repairBlockedAtMTU {
++		return []tsChunk{{off: 0, length: appLen, frag: false, padToPlain: wire - tsWireWrapOvh}}
++	}
++	if wire <= effMaxWire && inWin && !windowHitsMTU {
++		return []tsChunk{{off: 0, length: appLen, frag: false, padToPlain: (win.Hi + 1) - tsWireWrapOvh}}
++	}
++
++	target := effMaxWire
++	if windowHitsMTU {
++		target = win.Lo - 1 - repairMargin
++	}
++	perChunk := target - fragOvh
++	if perChunk <= 0 {
++		return []tsChunk{{off: 0, length: appLen, frag: false, padToPlain: wire - tsWireWrapOvh}}
++	}
++
++	var chunks []tsChunk
++	for off := 0; off < appLen; off += perChunk {
++		n := perChunk
++		if off+n > appLen {
++			n = appLen - off
++		}
++		plainLen := (fragOvh + n) - tsWireWrapOvh
++		chunks = append(chunks, tsChunk{
++			off:        off,
++			length:     n,
++			frag:       true,
++			padToPlain: tsPadPlainLen(plainLen, win, effMaxWire),
++		})
++	}
++	if len(chunks) == 0 {
++		plainLen := fragOvh - tsWireWrapOvh
++		chunks = append(chunks, tsChunk{
++			off:        0,
++			length:     0,
++			frag:       true,
++			padToPlain: tsPadPlainLen(plainLen, win, effMaxWire),
++		})
++	}
++	return chunks
++}
++
++type tsFragPartial struct {
++	buf     []byte
++	covered []bool
++	got     int
++}
++
++type tsReassembler struct {
++	msgs map[uint32]*tsFragPartial
++	cap  int
++}
++
++func newTsReassembler(maxInFlight int) *tsReassembler {
++	if maxInFlight <= 0 {
++		maxInFlight = 512
++	}
++	return &tsReassembler{msgs: make(map[uint32]*tsFragPartial), cap: maxInFlight}
++}
++
++func (r *tsReassembler) push(msgID uint32, off, total uint16, data []byte) ([]byte, bool) {
++	if total == 0 {
++		delete(r.msgs, msgID)
++		return []byte{}, true
++	}
++	if int(off)+len(data) > int(total) {
++		return nil, false
++	}
++	p := r.msgs[msgID]
++	if p == nil || len(p.buf) != int(total) {
++		p = &tsFragPartial{
++			buf:     make([]byte, total),
++			covered: make([]bool, total),
++		}
++		r.msgs[msgID] = p
++		for len(r.msgs) > r.cap {
++			for id := range r.msgs {
++				delete(r.msgs, id)
++				break
++			}
++		}
++	}
++	start := int(off)
++	for i := range data {
++		if !p.covered[start+i] {
++			p.buf[start+i] = data[i]
++			p.covered[start+i] = true
++			p.got++
++		}
++	}
++	if p.got >= int(total) {
++		delete(r.msgs, msgID)
++		return p.buf, true
++	}
++	return nil, false
++}
++
++func tsEncodeHeader(buf []byte, ftype byte, sid uint32, path uint8, seq uint32) {
++	buf[0] = ftype
++	binary.BigEndian.PutUint32(buf[1:5], sid)
++	buf[5] = path
++	binary.BigEndian.PutUint32(buf[6:10], seq)
++}
++
++type tsAckInfo struct {
++	AckPath  uint8
++	HighSeq  uint32
++	PktsRecv uint64
++	RecvAtUs uint64
++	HoldUs   uint32
++}
++
++// Per-path estimator: windowed minRTT (with receiver hold removed) and
++// time-decayed loss (lossTau = 15s, minLossPackets = 50).
++const (
++	tsLossTau        = 15 * time.Second
++	tsMinLossPackets = 50
++)
++
++type tsSendStamp struct {
++	at time.Time
++}
++
++type tsPathEstimator struct {
++	mu       sync.Mutex
++	sent     map[uint32]tsSendStamp
++	minRTT   time.Duration
++	minRTTAt time.Time
++
++	lastAck   tsAckInfo
++	haveLast  bool
++	lossSent  float64
++	lossRecv  float64
++	lossAt    time.Time
++}
++
++func newTsPathEstimator() *tsPathEstimator {
++	return &tsPathEstimator{sent: make(map[uint32]tsSendStamp)}
++}
++
++func (e *tsPathEstimator) onSend(seq uint32, now time.Time) {
++	e.mu.Lock()
++	e.sent[seq] = tsSendStamp{at: now}
++	if len(e.sent) > 8192 {
++		for k := range e.sent {
++			delete(e.sent, k)
++			if len(e.sent) <= 4096 {
++				break
++			}
++		}
++	}
++	e.mu.Unlock()
++}
++
++func (e *tsPathEstimator) decayLossLocked(now time.Time) {
++	if !e.lossAt.IsZero() {
++		dt := now.Sub(e.lossAt).Seconds()
++		if dt > 0 {
++			d := math.Exp(-dt / tsLossTau.Seconds())
++			e.lossSent *= d
++			e.lossRecv *= d
++		}
++	}
++	e.lossAt = now
++}
++
++func (e *tsPathEstimator) onAck(a tsAckInfo, now time.Time) {
++	e.mu.Lock()
++	defer e.mu.Unlock()
++
++	if si, ok := e.sent[a.HighSeq]; ok {
++		elapsed := now.Sub(si.at)
++		hold := time.Duration(a.HoldUs) * time.Microsecond
++		if elapsed >= 0 {
++			rtt := elapsed - hold
++			if rtt < time.Microsecond {
++				rtt = time.Microsecond
++			}
++			if e.minRTT == 0 || rtt < e.minRTT || now.Sub(e.minRTTAt) > 10*time.Second {
++				e.minRTT, e.minRTTAt = rtt, now
++			}
++		}
++		delete(e.sent, a.HighSeq)
++	}
++	if e.haveLast && (a.PktsRecv < e.lastAck.PktsRecv || int32(a.HighSeq-e.lastAck.HighSeq) <= 0) {
++		return
++	}
++	if e.haveLast {
++		sent := uint32(a.HighSeq - e.lastAck.HighSeq)
++		if sent > 0 && sent < 1000000 {
++			e.decayLossLocked(now)
++			e.lossSent += float64(sent)
++			e.lossRecv += float64(a.PktsRecv - e.lastAck.PktsRecv)
++		}
++	} else {
++		e.decayLossLocked(now)
++	}
++	e.lastAck, e.haveLast = a, true
++}
++
++func (e *tsPathEstimator) skipOutage() {
++	e.mu.Lock()
++	e.haveLast = false
++	e.mu.Unlock()
++}
++
++func (e *tsPathEstimator) loss() (float64, bool) {
++	e.mu.Lock()
++	defer e.mu.Unlock()
++	if e.lossSent < tsMinLossPackets {
++		return 0, false
++	}
++	l := 1.0 - e.lossRecv/e.lossSent
++	if l < 0 {
++		l = 0
++	} else if l > 1 {
++		l = 1
++	}
++	return l, true
++}
++
++func (e *tsPathEstimator) samples() float64 {
++	e.mu.Lock()
++	defer e.mu.Unlock()
++	return e.lossSent
++}
++
++func (e *tsPathEstimator) getMinRTT() time.Duration {
++	e.mu.Lock()
++	defer e.mu.Unlock()
++	return e.minRTT
++}
++
++// Hysteresis-banded multipath selection (from tsubasa/link/paths.go).
++const (
++	tsLossMarginAbs = 0.02
++	tsLossMarginRel = 0.25
++	tsRTTJoin       = 15 * time.Millisecond
++	tsRTTStay       = 25 * time.Millisecond
++	tsJoinDoubt     = 1.5
++	tsJoinSamples   = 60
++)
++
++type tsCandidate struct {
++	id    uint8
++	loss  float64
++	n     float64
++	known bool
++	rtt   time.Duration
++	dead  bool
++}
++
++func (c tsCandidate) atBest() float64 {
++	if c.n <= 0 {
++		return c.loss
++	}
++	return c.loss - tsJoinDoubt*math.Sqrt(c.loss*(1-c.loss)/c.n)
++}
++
++func tsIsActive(active []uint8, id uint8) bool {
++	for _, a := range active {
++		if a == id {
++			return true
++		}
++	}
++	return false
++}
++
++func tsChoosePaths(cands []tsCandidate, current []uint8) []uint8 {
++	var measured []tsCandidate
++	for _, c := range cands {
++		if c.known && !c.dead {
++			measured = append(measured, c)
++		}
++	}
++	if len(measured) == 0 {
++		var keep []uint8
++		for _, c := range cands {
++			if !c.dead && tsIsActive(current, c.id) {
++				keep = append(keep, c.id)
++			}
++		}
++		if len(keep) == 0 {
++			for _, c := range cands {
++				if !c.dead {
++					return []uint8{c.id}
++				}
++			}
++			out := make([]uint8, len(current))
++			copy(out, current)
++			return out
++		}
++		return keep
++	}
++	sort.Slice(measured, func(i, j int) bool {
++		a, b := measured[i], measured[j]
++		if a.loss != b.loss {
++			return a.loss < b.loss
++		}
++		if a.rtt != b.rtt {
++			return a.rtt < b.rtt
++		}
++		return a.id < b.id
++	})
++	best := measured[0]
++	margin := tsLossMarginAbs
++	if m := tsLossMarginRel * best.loss; m > margin {
++		margin = m
++	}
++	out := []uint8{best.id}
++	for _, c := range measured[1:] {
++		lossLimit, rttLimit := margin, tsRTTJoin
++		if tsIsActive(current, c.id) {
++			lossLimit, rttLimit = 2*margin, tsRTTStay
++		}
++		if c.atBest() <= best.loss+lossLimit && c.rtt <= best.rtt+rttLimit {
++			out = append(out, c.id)
++		}
++	}
++	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
++	return out
++}
+diff --git a/transport/hysteria/tsubasa/tsubasa_test.go b/transport/hysteria/tsubasa/tsubasa_test.go
+new file mode 100644
+index 0000000..ffc3632
+--- /dev/null
++++ b/transport/hysteria/tsubasa/tsubasa_test.go
+@@ -0,0 +1,396 @@
++package tsubasa
++
++import (
++	"bytes"
++	"encoding/binary"
++	"errors"
++	"math/rand"
++	"net"
++	"os"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++func TestTsubasaFECRecovery(t *testing.T) {
++	enc := newFecEncoder()
++	dec := newFecDecoder(16)
++
++	var payloads [][]byte
++	for i := 0; i < 8; i++ {
++		p := make([]byte, 100+i*10)
++		for j := range p {
++			p[j] = byte(i*17 + j)
++		}
++		payloads = append(payloads, p)
++		gen, idx := enc.addSource(p)
++		// Drop packet 2 and packet 5
++		if i == 2 || i == 5 {
++			continue
++		}
++		recs := dec.addSource(gen, idx, p)
++		if len(recs) != 1 || !bytes.Equal(recs[0].Payload, p) {
++			t.Fatalf("unexpected direct recovery for %d", i)
++		}
++	}
++	metas, coded := enc.seal(2)
++	if len(metas) != 2 {
++		t.Fatalf("expected 2 repairs, got %d", len(metas))
++	}
++	var rebuilt [][]byte
++	for i := range metas {
++		recs := dec.addRepair(metas[i], coded[i])
++		for _, r := range recs {
++			if r.Reconstructed {
++				rebuilt = append(rebuilt, r.Payload)
++			}
++		}
++	}
++	if len(rebuilt) != 2 {
++		t.Fatalf("expected 2 reconstructed packets, got %d", len(rebuilt))
++	}
++}
++
++type impairedLoopConn struct {
++	dropFn  func(pkt []byte, to net.Addr) bool
++	local   *net.UDPAddr
++	peer    *impairedLoopConn
++	recvCh  chan tsDeliveredPkt
++	closeCh chan struct{}
++	once    sync.Once
++	closed  atomic.Bool
++}
++
++func newImpairedPair(dropAtoB, dropBtoA func([]byte, net.Addr) bool) (*impairedLoopConn, *impairedLoopConn) {
++	a := &impairedLoopConn{
++		dropFn:  dropAtoB,
++		local:   &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 41001},
++		recvCh:  make(chan tsDeliveredPkt, 1024),
++		closeCh: make(chan struct{}),
++	}
++	b := &impairedLoopConn{
++		dropFn:  dropBtoA,
++		local:   &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 41002},
++		recvCh:  make(chan tsDeliveredPkt, 1024),
++		closeCh: make(chan struct{}),
++	}
++	a.peer = b
++	b.peer = a
++	return a, b
++}
++
++func (c *impairedLoopConn) ReadFrom(p []byte) (int, net.Addr, error) {
++	select {
++	case pkt := <-c.recvCh:
++		return copy(p, pkt.data), pkt.addr, nil
++	case <-c.closeCh:
++		return 0, nil, net.ErrClosed
++	}
++}
++
++func (c *impairedLoopConn) WriteTo(p []byte, addr net.Addr) (int, error) {
++	select {
++	case <-c.closeCh:
++		return 0, net.ErrClosed
++	default:
++	}
++	if c.dropFn != nil && c.dropFn(p, addr) {
++		return len(p), nil
++	}
++	cp := make([]byte, len(p))
++	copy(cp, p)
++	select {
++	case c.peer.recvCh <- tsDeliveredPkt{data: cp, addr: c.local}:
++	case <-c.peer.closeCh:
++	case <-c.closeCh:
++	default:
++	}
++	return len(p), nil
++}
++
++func (c *impairedLoopConn) Close() error {
++	c.once.Do(func() {
++		c.closed.Store(true)
++		close(c.closeCh)
++	})
++	return nil
++}
++func (c *impairedLoopConn) LocalAddr() net.Addr                { return c.local }
++func (c *impairedLoopConn) SetDeadline(t time.Time) error      { return nil }
++func (c *impairedLoopConn) SetReadDeadline(t time.Time) error  { return nil }
++func (c *impairedLoopConn) SetWriteDeadline(t time.Time) error { return nil }
++
++func TestTsubasaDropWindowCanaryCalibration(t *testing.T) {
++	rng := rand.New(rand.NewSource(42))
++	var rngMu sync.Mutex
++	// Drop wire sizes [312, 532] plus 15% random loss
++	dropWin := func(pkt []byte, _ net.Addr) bool {
++		if len(pkt) >= 312 && len(pkt) <= 532 {
++			return true
++		}
++		rngMu.Lock()
++		d := rng.Float64() < 0.15
++		rngMu.Unlock()
++		return d
++	}
++
++	cRaw, sRaw := newImpairedPair(nil, dropWin)
++	srv, err := WrapServerPacketConnTsubasa(sRaw, TsubasaOptions{Password: "test-pass-123", Window: "none"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer srv.Close()
++
++	cli, err := WrapClientPacketConnTsubasa([]net.PacketConn{cRaw}, sRaw.LocalAddr(), TsubasaOptions{Password: "test-pass-123", Window: "auto"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer cli.Close()
++
++	// Send an initial packet so server learns canonAddr & client hears back
++	_, _ = cli.WriteTo([]byte("hello-quic-init"), sRaw.LocalAddr())
++	buf := make([]byte, 2048)
++	n, addr, err := srv.ReadFrom(buf)
++	if err != nil || n == 0 {
++		t.Fatalf("server failed initial read: %v", err)
++	}
++	_, _ = srv.WriteTo([]byte("hello-quic-ack"), addr)
++	_, _, _ = cli.ReadFrom(buf)
++
++	tc := cli.(*tsClientPacketConn)
++	deadline := time.Now().Add(15 * time.Second)
++	for time.Now().Before(deadline) {
++		w, _ := tc.sess.getWindow()
++		if w.active() && w.Lo >= 300 && w.Lo <= 325 && w.Hi >= 520 && w.Hi <= 545 {
++			return
++		}
++		time.Sleep(100 * time.Millisecond)
++	}
++	w, _ := tc.sess.getWindow()
++	t.Fatalf("calibration did not converge near [312,532]: got %+v", w)
++}
++
++func TestTsubasaECMPChoosePaths(t *testing.T) {
++	cands := []tsCandidate{
++		{id: 0, loss: 0.22, n: 200, known: true, rtt: 100 * time.Millisecond},
++		{id: 1, loss: 0.01, n: 200, known: true, rtt: 40 * time.Millisecond},
++		{id: 2, loss: 0.015, n: 200, known: true, rtt: 45 * time.Millisecond},
++	}
++	chosen := tsChoosePaths(cands, []uint8{0})
++	if len(chosen) != 2 || chosen[0] != 1 || chosen[1] != 2 {
++		t.Fatalf("expected paths [1 2], got %v", chosen)
++	}
++}
++
++func TestTsubasaMultipathEndToEnd(t *testing.T) {
++	c0, s0 := newImpairedPair(nil, nil)
++	c1, s1 := newImpairedPair(nil, nil)
++	c1.local = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 41003}
++	s1.peer = c1
++	// Route s1 inbound into s0's receive channel so single server socket sees both client ports
++	go func() {
++		buf := make([]byte, 4096)
++		for {
++			n, addr, err := s1.ReadFrom(buf)
++			if err != nil {
++				return
++			}
++			cp := make([]byte, n)
++			copy(cp, buf[:n])
++			select {
++			case s0.recvCh <- tsDeliveredPkt{data: cp, addr: addr}:
++			case <-s0.closeCh:
++				return
++			}
++		}
++	}()
++	defer s1.Close()
++
++	srv, err := WrapServerPacketConnTsubasa(s0, TsubasaOptions{Password: "test-mp-pass", Window: "none"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer srv.Close()
++
++	cli, err := WrapClientPacketConnTsubasa([]net.PacketConn{c0, c1}, s0.LocalAddr(), TsubasaOptions{Password: "test-mp-pass", Window: "none"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer cli.Close()
++
++	_, _ = cli.WriteTo([]byte("mp-init"), s0.LocalAddr())
++	buf := make([]byte, 2048)
++	_, addr, err := srv.ReadFrom(buf)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	tc := cli.(*tsClientPacketConn)
++	deadline := time.Now().Add(4 * time.Second)
++	for time.Now().Before(deadline) {
++		_, _ = cli.WriteTo([]byte("mp-keep-busy"), s0.LocalAddr())
++		_, _, _ = srv.ReadFrom(buf)
++		_, _ = srv.WriteTo([]byte("mp-ack"), addr)
++		_, _, _ = cli.ReadFrom(buf)
++		act := tc.sess.active.Load().([]uint8)
++		if len(act) == 2 {
++			for i := 0; i < 10; i++ {
++				_, _ = cli.WriteTo([]byte("mp-data"), s0.LocalAddr())
++				_, _, _ = srv.ReadFrom(buf)
++				_, _ = srv.WriteTo([]byte("mp-reply"), addr)
++				_, _, _ = cli.ReadFrom(buf)
++			}
++			ts := srv.(*tsServerPacketConn)
++			ts.mu.RLock()
++			sess := ts.sessions[tc.sess.sid]
++			ts.mu.RUnlock()
++			sess.addrMu.RLock()
++			a0, a1 := sess.pathAddrs[0], sess.pathAddrs[1]
++			sess.addrMu.RUnlock()
++			if a0 == nil || a1 == nil || a0.String() != c0.local.String() || a1.String() != c1.local.String() {
++				t.Fatalf("pathAddrs clobbered: path0=%v (want %v) path1=%v (want %v)", a0, c0.local, a1, c1.local)
++			}
++			return
++		}
++		time.Sleep(25 * time.Millisecond)
++	}
++	t.Fatalf("multipath did not activate both paths in time: active=%v", tc.sess.active.Load().([]uint8))
++}
++
++func TestTsubasaFragWindowAtMTU(t *testing.T) {
++	for _, fec := range []bool{false, true} {
++		dropBig := func(pkt []byte, _ net.Addr) bool {
++			return len(pkt) >= 600 && len(pkt) <= 1452
++		}
++		cRaw, sRaw := newImpairedPair(dropBig, dropBig)
++		fecVal := fec
++		opts := TsubasaOptions{Password: "frag-pass", FEC: &fecVal, Window: "628-1480", MTU: 1452}
++		srv, err := WrapServerPacketConnTsubasa(sRaw, opts)
++		if err != nil {
++			t.Fatal(err)
++		}
++		cli, err := WrapClientPacketConnTsubasa([]net.PacketConn{cRaw}, sRaw.LocalAddr(), opts)
++		if err != nil {
++			srv.Close()
++			t.Fatal(err)
++		}
++
++		payload := bytes.Repeat([]byte{0xAB}, 1250)
++		_, _ = cli.WriteTo(payload, sRaw.LocalAddr())
++		buf := make([]byte, 2048)
++		_ = srv.SetReadDeadline(time.Now().Add(2 * time.Second))
++		n, _, err := srv.ReadFrom(buf)
++		srv.Close()
++		cli.Close()
++		if err != nil {
++			t.Fatalf("fec=%v: expected fragmented packet delivery, got err=%v", fec, err)
++		}
++		if !bytes.Equal(buf[:n], payload) {
++			t.Fatalf("fec=%v: reassembled payload mismatch: got %d bytes, want %d", fec, n, len(payload))
++		}
++	}
++}
++
++func TestTsubasaReplayAndProbeReqDefense(t *testing.T) {
++	cRaw, sRaw := newImpairedPair(nil, nil)
++	srv, err := WrapServerPacketConnTsubasa(sRaw, TsubasaOptions{Password: "replay-pass", Window: "none"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer srv.Close()
++
++	cr, err := newTsCrypto("replay-pass")
++	if err != nil {
++		t.Fatal(err)
++	}
++	// 1. ProbeReq before any data frame on session must trigger 0 responses
++	s := newTsSession(0x12345678, true, cr, false, 8, 1, 0.001, tsWindow{}, 1452)
++	var pb [11]byte
++	pb[4] = 1
++	binary.BigEndian.PutUint16(pb[5:7], 120)
++	pb[7] = 3
++	probeReq := s.sealFrame(0, tsFrameProbeReq, pb[:], 0)
++	_, _ = cRaw.WriteTo(probeReq, sRaw.LocalAddr())
++	time.Sleep(50 * time.Millisecond)
++	select {
++	case pkt := <-cRaw.recvCh:
++		t.Fatalf("unexpected probe response before data frame (%d bytes)", len(pkt.data))
++	default:
++	}
++
++	// 2. Replayed data frame must be dropped by anti-replay window
++	var dataBody [7]byte
++	binary.BigEndian.PutUint16(dataBody[0:2], 5)
++	copy(dataBody[2:], []byte("hello"))
++	dataWire := s.sealFrame(0, tsFrameData, dataBody[:], 0)
++	_, _ = cRaw.WriteTo(dataWire, sRaw.LocalAddr())
++	buf := make([]byte, 2048)
++	_ = srv.SetReadDeadline(time.Now().Add(time.Second))
++	n, _, err := srv.ReadFrom(buf)
++	if err != nil || n != 5 {
++		t.Fatalf("expected initial data frame, got n=%d err=%v", n, err)
++	}
++	_, _ = cRaw.WriteTo(dataWire, sRaw.LocalAddr())
++	_ = srv.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
++	if n2, _, err2 := srv.ReadFrom(buf); err2 == nil {
++		t.Fatalf("expected replayed packet to be dropped, got %d bytes", n2)
++	}
++}
++
++func TestTsubasaReadDeadline(t *testing.T) {
++	cRaw, sRaw := newImpairedPair(nil, nil)
++	cli, err := WrapClientPacketConnTsubasa([]net.PacketConn{cRaw}, sRaw.LocalAddr(), TsubasaOptions{Password: "dl-pass", Window: "none"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer cli.Close()
++	defer sRaw.Close()
++
++	_ = cli.SetReadDeadline(time.Now().Add(30 * time.Millisecond))
++	buf := make([]byte, 64)
++	_, _, err = cli.ReadFrom(buf)
++	var ne net.Error
++	if !errors.As(err, &ne) || !ne.Timeout() || !errors.Is(err, os.ErrDeadlineExceeded) {
++		t.Fatalf("expected timeout / ErrDeadlineExceeded, got %v", err)
++	}
++}
++
++func TestTsubasaLowPMTUCalibration(t *testing.T) {
++	dropAbove1250 := func(pkt []byte, _ net.Addr) bool {
++		return len(pkt) > 1250
++	}
++	cRaw, sRaw := newImpairedPair(nil, dropAbove1250)
++	srv, err := WrapServerPacketConnTsubasa(sRaw, TsubasaOptions{Password: "pmtu-pass", Window: "none"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer srv.Close()
++
++	cli, err := WrapClientPacketConnTsubasa([]net.PacketConn{cRaw}, sRaw.LocalAddr(), TsubasaOptions{Password: "pmtu-pass", Window: "auto", MTU: 1452})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer cli.Close()
++
++	_, _ = cli.WriteTo([]byte("pmtu-init"), sRaw.LocalAddr())
++	buf := make([]byte, 2048)
++	_, addr, err := srv.ReadFrom(buf)
++	if err != nil {
++		t.Fatal(err)
++	}
++	_, _ = srv.WriteTo([]byte("pmtu-ack"), addr)
++	_, _, _ = cli.ReadFrom(buf)
++
++	tc := cli.(*tsClientPacketConn)
++	deadline := time.Now().Add(15 * time.Second)
++	for time.Now().Before(deadline) {
++		w, mw := tc.sess.getWindow()
++		if !w.active() && mw >= 1245 && mw <= 1250 {
++			return
++		}
++		time.Sleep(100 * time.Millisecond)
++	}
++	w, mw := tc.sess.getWindow()
++	t.Fatalf("expected low-PMTU calibration to converge to maxWire ~1250 with inactive window, got win=%+v maxWire=%d", w, mw)
++}
+diff --git a/transport/tuic/congestion_v2/bbr_sender.go b/transport/tuic/congestion_v2/bbr_sender.go
+index effa2fd..55573bc 100644
+--- a/transport/tuic/congestion_v2/bbr_sender.go
++++ b/transport/tuic/congestion_v2/bbr_sender.go
+@@ -451,7 +451,10 @@ func (b *bbrSender) OnPacketLost(number congestion.PacketNumber, lostBytes, prio
+ 
+ // OnRetransmissionTimeout implements the SendAlgorithm interface.
+ func (b *bbrSender) OnRetransmissionTimeout(packetsRetransmitted bool) {
+-	// Do nothing.
++	if packetsRetransmitted {
++		b.numLossEventsInRound = 0
++		b.bytesLostInRound = 0
++	}
+ }
+ 
+ // SetMaxDatagramSize implements the SendAlgorithm interface.
+@@ -990,14 +993,19 @@ func (b *bbrSender) shouldExitStartupDueToLoss(lastPacketSendState *sendTimeStat
+ 	}
+ 
+ 	inflightAtSend := lastPacketSendState.bytesInFlight
+-
+-	if inflightAtSend > 0 && b.bytesLostInRound > 0 {
+-		if b.bytesLostInRound > congestion.ByteCount(float64(inflightAtSend)*quicBbr2DefaultLossThreshold) {
+-			return true
+-		}
++	if inflightAtSend <= 0 || b.bytesLostInRound <= 0 || b.maxDatagramSize <= 0 {
+ 		return false
+ 	}
+-	return false
++	lostPkts := float64(b.bytesLostInRound) / float64(b.maxDatagramSize)
++	totalPkts := float64(inflightAtSend) / float64(b.maxDatagramSize)
++	if totalPkts < 1.0 {
++		totalPkts = 1.0
++	}
++	excess := lostPkts - 0.5 - quicBbr2DefaultLossThreshold*totalPkts
++	if excess <= 0 {
++		return false
++	}
++	return excess*excess > 2.75*quicBbr2DefaultLossThreshold*(1.0-quicBbr2DefaultLossThreshold)*totalPkts
+ }
+ 
+ func bdpFromRttAndBandwidth(rtt time.Duration, bandwidth Bandwidth) congestion.ByteCount {
+diff --git a/transport/tuic/congestion_v2/brutal.go b/transport/tuic/congestion_v2/brutal.go
+index 68944e7..2422aae 100644
+--- a/transport/tuic/congestion_v2/brutal.go
++++ b/transport/tuic/congestion_v2/brutal.go
+@@ -1,6 +1,7 @@
+ package congestion
+ 
+ import (
++	"math"
+ 	"time"
+ 
+ 	"github.com/metacubex/quic-go/congestion"
+@@ -8,11 +9,17 @@ import (
+ )
+ 
+ const (
+-	brutalPacketInfoSlotCount     = 5 // slot index is based on seconds, so this samples the recent 5 seconds.
+-	brutalMinSampleCount          = 50
++	brutalMinSampleCount          = 50.0
+ 	brutalMinAckRate              = 0.8
+ 	brutalCongestionWindowFactor  = 2
+ 	brutalInitialCongestionWindow = congestion.ByteCount(10240)
++	brutalLossTau                 = 2500 * time.Millisecond
++	brutalMinRTTWindow            = 20 * time.Second
++	brutalQueueSuppressRounds     = 2
++	brutalQueueCapRounds          = 4
++	brutalMaxQueuedRounds         = 6
++	brutalDrainRefreshRounds      = 8
++	brutalMinBps                  = 65536
+ )
+ 
+ var _ congestion.CongestionControlEx = (*BrutalSender)(nil)
+@@ -23,28 +30,60 @@ type BrutalSender struct {
+ 	maxDatagramSize congestion.ByteCount
+ 	pacer           *Pacer
+ 
+-	packetInfoSlots [brutalPacketInfoSlotCount]brutalPacketInfo
+-	ackRate         float64
+-}
++	ackRate float64
++
++	// Smooth time-decayed loss counters
++	lossAcked float64
++	lossLost  float64
++	lossAt    monotime.Time
++
++	// Round-trip & standing-queue tracking for anti-avalanche
++	lastSentPacket      congestion.PacketNumber
++	currentRoundTripEnd congestion.PacketNumber
++	minRTT              time.Duration
++	minRTTAt            monotime.Time
++	roundMinRTT         time.Duration
++	standingRTT         time.Duration
++	queuedRounds        int
++	drainRounds         int
+ 
+-type brutalPacketInfo struct {
+-	timestamp int64
+-	ackCount  uint64
+-	lossCount uint64
++	bwEst           float64
++	roundStartAt    monotime.Time
++	roundAckedBytes uint64
+ }
+ 
+ func NewBrutalSender(bps uint64) *BrutalSender {
+ 	b := &BrutalSender{
+-		bps:             congestion.ByteCount(bps),
+-		maxDatagramSize: congestion.InitialPacketSize,
+-		ackRate:         1,
++		bps:                 congestion.ByteCount(bps),
++		maxDatagramSize:     congestion.InitialPacketSize,
++		ackRate:             1.0,
++		lastSentPacket:      -1,
++		currentRoundTripEnd: -1,
+ 	}
+ 	b.pacer = NewPacer(func() congestion.ByteCount {
+-		return congestion.ByteCount(float64(b.bps) / b.ackRate)
++		return b.pacingRate()
+ 	})
+ 	return b
+ }
+ 
++func (b *BrutalSender) pacingRate() congestion.ByteCount {
++	effRate := float64(b.bps)
++	switch {
++	case b.queuedRounds < brutalQueueSuppressRounds:
++		effRate /= b.ackRate
++	case b.queuedRounds >= brutalQueueCapRounds && b.bwEst > 0 && b.bwEst < effRate:
++		effRate = b.bwEst * 0.875
++	case b.queuedRounds == brutalQueueCapRounds-1 && b.bwEst > 0 && b.bwEst < effRate:
++		effRate = b.bwEst
++	case b.queuedRounds == brutalQueueSuppressRounds && b.bwEst > 0 && b.bwEst*1.125 < effRate:
++		effRate = b.bwEst * 1.125
++	}
++	if effRate < brutalMinBps {
++		effRate = brutalMinBps
++	}
++	return congestion.ByteCount(effRate)
++}
++
+ func (b *BrutalSender) SetRTTStatsProvider(rttStats congestion.RTTStatsProvider) {
+ 	b.rttStats = rttStats
+ }
+@@ -69,7 +108,14 @@ func (b *BrutalSender) GetCongestionWindow() congestion.ByteCount {
+ 	if rtt <= 0 {
+ 		return brutalInitialCongestionWindow
+ 	}
+-	cwnd := congestion.ByteCount(float64(b.bps) * rtt.Seconds() * brutalCongestionWindowFactor / b.ackRate)
++	if b.minRTT > 0 {
++		if rtt < b.minRTT {
++			rtt = b.minRTT
++		} else if rtt > 2*b.minRTT {
++			rtt = 2 * b.minRTT
++		}
++	}
++	cwnd := congestion.ByteCount(float64(b.pacingRate()) * rtt.Seconds() * brutalCongestionWindowFactor)
+ 	if cwnd < b.maxDatagramSize {
+ 		cwnd = b.maxDatagramSize
+ 	}
+@@ -78,30 +124,109 @@ func (b *BrutalSender) GetCongestionWindow() congestion.ByteCount {
+ 
+ func (b *BrutalSender) OnPacketSent(sentTime monotime.Time, bytesInFlight congestion.ByteCount, packetNumber congestion.PacketNumber, bytes congestion.ByteCount, isRetransmittable bool) {
+ 	b.pacer.SentPacket(sentTime, bytes)
++	if packetNumber > b.lastSentPacket {
++		b.lastSentPacket = packetNumber
++	}
+ }
+ 
+ func (b *BrutalSender) OnPacketAcked(number congestion.PacketNumber, ackedBytes congestion.ByteCount, priorInFlight congestion.ByteCount, eventTime monotime.Time) {
+-	// Brutal uses OnCongestionEventEx to update ACK rate from acked/lost packet counts.
+ }
+ 
+ func (b *BrutalSender) OnCongestionEvent(number congestion.PacketNumber, lostBytes congestion.ByteCount, priorInFlight congestion.ByteCount) {
+-	// Brutal uses OnCongestionEventEx to update ACK rate from acked/lost packet counts.
++}
++
++func (b *BrutalSender) isQueueBuilding() bool {
++	if b.minRTT <= 0 || b.standingRTT <= 0 || b.rttStats == nil {
++		return false
++	}
++	slack := b.minRTT / 2
++	if md := b.rttStats.MeanDeviation() / 2; md > slack {
++		slack = md
++	}
++	if 2*time.Millisecond > slack {
++		slack = 2 * time.Millisecond
++	}
++	return b.standingRTT > b.minRTT+slack
+ }
+ 
+ func (b *BrutalSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, eventTime monotime.Time, ackedPackets []congestion.AckedPacketInfo, lostPackets []congestion.LostPacketInfo) {
+-	currentTimestamp := int64(time.Duration(eventTime) / time.Second)
+-	slot := currentTimestamp % brutalPacketInfoSlotCount
+-	if b.packetInfoSlots[slot].timestamp == currentTimestamp {
+-		b.packetInfoSlots[slot].lossCount += uint64(len(lostPackets))
+-		b.packetInfoSlots[slot].ackCount += uint64(len(ackedPackets))
+-	} else {
+-		b.packetInfoSlots[slot] = brutalPacketInfo{
+-			timestamp: currentTimestamp,
+-			ackCount:  uint64(len(ackedPackets)),
+-			lossCount: uint64(len(lostPackets)),
++	if b.rttStats != nil {
++		if lr := b.rttStats.LatestRTT(); lr > 0 {
++			if b.minRTT <= 0 || lr < b.minRTT || (b.queuedRounds == 0 && eventTime.Sub(b.minRTTAt) > brutalMinRTTWindow) {
++				b.minRTT = lr
++				b.minRTTAt = eventTime
++			} else if lr <= b.minRTT+b.minRTT/8 {
++				b.minRTTAt = eventTime
++			}
++			if b.roundMinRTT <= 0 || lr < b.roundMinRTT {
++				b.roundMinRTT = lr
++			}
+ 		}
+ 	}
+-	b.updateAckRate(currentTimestamp)
++
++	if len(ackedPackets) > 0 {
++		for _, p := range ackedPackets {
++			b.roundAckedBytes += uint64(p.BytesAcked)
++		}
++		lastAcked := ackedPackets[len(ackedPackets)-1].PacketNumber
++		if b.currentRoundTripEnd < 0 || lastAcked > b.currentRoundTripEnd {
++			maxRoundDur := time.Second
++			if b.minRTT > 0 && 4*b.minRTT > maxRoundDur {
++				maxRoundDur = 4 * b.minRTT
++			}
++			if !b.roundStartAt.IsZero() && b.roundAckedBytes > 0 {
++				dur := eventTime.Sub(b.roundStartAt)
++				if dur >= 10*time.Millisecond && dur <= maxRoundDur {
++					sample := float64(b.roundAckedBytes) / dur.Seconds()
++					if b.bwEst <= 0 {
++						b.bwEst = sample
++					} else {
++						b.bwEst = 0.75*b.bwEst + 0.25*sample
++					}
++				}
++			}
++			b.roundAckedBytes = 0
++			b.roundStartAt = eventTime
++			b.currentRoundTripEnd = b.lastSentPacket
++			if b.roundMinRTT > 0 {
++				b.standingRTT = b.roundMinRTT
++			}
++			b.roundMinRTT = 0
++			if b.isQueueBuilding() {
++				if b.queuedRounds >= brutalQueueCapRounds {
++					b.drainRounds++
++				}
++				if b.queuedRounds < brutalMaxQueuedRounds {
++					b.queuedRounds++
++				}
++				if b.drainRounds >= brutalDrainRefreshRounds && b.standingRTT > 0 {
++					b.minRTT = b.standingRTT
++					b.minRTTAt = eventTime
++					b.queuedRounds = 0
++					b.drainRounds = 0
++				}
++			} else {
++				b.drainRounds = 0
++				if b.queuedRounds > 0 {
++					b.queuedRounds--
++				}
++			}
++		}
++	}
++
++	if !b.lossAt.IsZero() {
++		dt := eventTime.Sub(b.lossAt).Seconds()
++		if dt > 0 {
++			d := math.Exp(-dt / brutalLossTau.Seconds())
++			b.lossAcked *= d
++			b.lossLost *= d
++		}
++	}
++	b.lossAt = eventTime
++	b.lossAcked += float64(len(ackedPackets))
++	b.lossLost += float64(len(lostPackets))
++
++	b.updateAckRate()
+ }
+ 
+ func (b *BrutalSender) SetMaxDatagramSize(size congestion.ByteCount) {
+@@ -109,33 +234,25 @@ func (b *BrutalSender) SetMaxDatagramSize(size congestion.ByteCount) {
+ 	b.pacer.SetMaxDatagramSize(size)
+ }
+ 
+-func (b *BrutalSender) InSlowStart() bool {
+-	return false
+-}
+-
+-func (b *BrutalSender) InRecovery() bool {
+-	return false
+-}
+-
++func (b *BrutalSender) InSlowStart() bool   { return false }
++func (b *BrutalSender) InRecovery() bool    { return false }
+ func (b *BrutalSender) MaybeExitSlowStart() {}
+ 
+-func (b *BrutalSender) OnRetransmissionTimeout(packetsRetransmitted bool) {}
+-
+-func (b *BrutalSender) updateAckRate(currentTimestamp int64) {
+-	minTimestamp := currentTimestamp - brutalPacketInfoSlotCount
+-	var ackCount, lossCount uint64
+-	for _, info := range b.packetInfoSlots {
+-		if info.timestamp < minTimestamp {
+-			continue
+-		}
+-		ackCount += info.ackCount
+-		lossCount += info.lossCount
++func (b *BrutalSender) OnRetransmissionTimeout(packetsRetransmitted bool) {
++	if packetsRetransmitted {
++		b.lossAcked = 0
++		b.lossLost = 0
++		b.ackRate = 1.0
+ 	}
+-	if ackCount+lossCount < brutalMinSampleCount {
+-		b.ackRate = 1
++}
++
++func (b *BrutalSender) updateAckRate() {
++	total := b.lossAcked + b.lossLost
++	if total < brutalMinSampleCount {
++		b.ackRate = 1.0
+ 		return
+ 	}
+-	rate := float64(ackCount) / float64(ackCount+lossCount)
++	rate := b.lossAcked / total
+ 	if rate < brutalMinAckRate {
+ 		b.ackRate = brutalMinAckRate
+ 		return
+-- 
+2.55.0.windows.5
+

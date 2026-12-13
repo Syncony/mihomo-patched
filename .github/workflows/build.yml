@@ -55,8 +55,8 @@ jobs:
         if: steps.ver.outputs.exists == 'false'
         working-directory: src
         run: |
-          git config user.name "ci"
-          git config user.email "ci@users.noreply.github.com"
+          git config user.name "Syncony"
+          git config user.email "110027245+Syncony@users.noreply.github.com"
           git am --3way ../self/patches/*.patch
 
       - name: Set up Go
@@ -69,7 +69,7 @@ jobs:
       - name: Test patched packages
         if: steps.ver.outputs.exists == 'false'
         working-directory: src
-        run: go test -race -count=1 ./component/tls/... ./adapter/outbound/ ./constant/
+        run: go test -race -count=1 ./component/tls/... ./adapter/outbound/ ./constant/ ./transport/hysteria/tsubasa/...
 
       - name: Build
         if: steps.ver.outputs.exists == 'false'
@@ -104,7 +104,7 @@ jobs:
           REPO="${{ github.repository }}"
           TAG="${{ steps.ver.outputs.version }}"
           TREE=$(gh api "repos/${REPO}/git/commits/${GITHUB_SHA}" --jq .tree.sha)
-          COMMIT=$(gh api "repos/${REPO}/git/commits" -f message="Release ${TAG}" -f tree="${TREE}" -f "parents[]=${GITHUB_SHA}" --jq .sha)
+          COMMIT=$(gh api "repos/${REPO}/git/commits" -f message="Release ${TAG}" -f tree="${TREE}" -f "parents[]=${GITHUB_SHA}" -f "author[name]=Syncony" -f "author[email]=110027245+Syncony@users.noreply.github.com" -f "committer[name]=Syncony" -f "committer[email]=110027245+Syncony@users.noreply.github.com" --jq .sha)
           # A tag left by a run that failed before releasing is replaced.
           gh api -X DELETE "repos/${REPO}/git/refs/tags/${TAG}" >/dev/null 2>&1 || true
           gh api "repos/${REPO}/git/refs" -f ref="refs/tags/${TAG}" -f sha="${COMMIT}" >/dev/null

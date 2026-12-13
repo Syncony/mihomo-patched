@@ -1,5 +1,5 @@
 From d0acc86df8b84588dfafa2c6058e8feac02e0fd3 Mon Sep 17 00:00:00 2001
-From: ci <ci@users.noreply.github.com>
+From: Syncony <110027245+Syncony@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 13:40:01 +0800
 Subject: [PATCH] feat(outbound): preconnect keeps TCP conns to the proxy
  server warm

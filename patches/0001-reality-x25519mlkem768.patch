@@ -1,5 +1,5 @@
 From b7e73d7a45bf094a0dc61f3ab9b71a708d45cf6f Mon Sep 17 00:00:00 2001
-From: ci <ci@users.noreply.github.com>
+From: Syncony <110027245+Syncony@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 13:36:12 +0800
 Subject: [PATCH] fix(tls): add X25519MLKEM768 key share to REALITY ClientHello
 
