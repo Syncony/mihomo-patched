@@ -337,7 +337,7 @@ new file mode 100644
 index 0000000..f600807
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/conn.go
-@@ -0,0 +1,1973 @@
+@@ -0,0 +1,2163 @@
 +package tsubasa
 +
 +import (
@@ -390,6 +390,9 @@ index 0000000..f600807
 +	tsClientSocketBuffer   = 4 << 20
 +	tsServerSocketBuffer   = 8 << 20
 +	tsMinSocketBuffer      = 64 << 10
++	tsFecMinWilsonSamples  = 32
++	tsReadErrMaxConsec     = 12
++	tsReadErrMaxBackoff    = 20 * time.Millisecond
 +)
 +
 +// tsGrowSocketBuffer asks for target bytes and steps down by 3/4 on refusal so
@@ -579,6 +582,7 @@ index 0000000..f600807
 +	hasData     atomic.Bool
 +	firstHeard  atomic.Bool
 +	initCfgSent atomic.Bool
++	pendingFEC  atomic.Bool
 +	lastSeenNs  atomic.Int64
 +}
 +
@@ -767,15 +771,31 @@ index 0000000..f600807
 +
 +		if s.enc.pending() >= s.fecGen {
 +			k := s.enc.pending()
-+			metas, coded := s.enc.seal(s.redundancy)
++			metas, coded := s.enc.seal(s.repairsForGenLocked(k))
 +			s.genStartAt = time.Time{}
 +			s.lastSrcAt = time.Time{}
 +			s.creditHarqLocked(k)
 +			out = append(out, s.sealRepairs(metas, coded, win, maxWire)...)
 +		}
 +	}
++	s.pendingFEC.Store(s.enc.pending() > 0)
 +	s.fecMu.Unlock()
 +	return out
++}
++
++func (s *tsSession) repairsForGenLocked(k int) int {
++	r := s.redundancy
++	if k < s.fecGen && s.fecGen > 0 {
++		scaled := (r*k + s.fecGen - 1) / s.fecGen
++		if scaled < s.fecMin {
++			scaled = s.fecMin
++		}
++		if scaled > r {
++			scaled = r
++		}
++		r = scaled
++	}
++	return r
 +}
 +
 +func (s *tsSession) creditHarqLocked(k int) {
@@ -805,13 +825,14 @@ index 0000000..f600807
 +}
 +
 +func (s *tsSession) flushFEC(now time.Time) []tsOutPacket {
-+	if !s.fecOn {
++	if !s.fecOn || !s.pendingFEC.Load() {
 +		return nil
 +	}
 +	win, maxWire := s.getWindow()
 +	s.fecMu.Lock()
 +	defer s.fecMu.Unlock()
 +	if s.enc.pending() == 0 {
++		s.pendingFEC.Store(false)
 +		return nil
 +	}
 +	if !s.lastSrcAt.IsZero() && now.Sub(s.lastSrcAt) < tsFECIdleGap &&
@@ -819,9 +840,10 @@ index 0000000..f600807
 +		return nil
 +	}
 +	k := s.enc.pending()
-+	metas, coded := s.enc.seal(s.redundancy)
++	metas, coded := s.enc.seal(s.repairsForGenLocked(k))
 +	s.genStartAt = time.Time{}
 +	s.lastSrcAt = time.Time{}
++	s.pendingFEC.Store(false)
 +	s.creditHarqLocked(k)
 +	return s.sealRepairs(metas, coded, win, maxWire)
 +}
@@ -1109,6 +1131,32 @@ index 0000000..f600807
 +	return out
 +}
 +
++func (s *tsSession) recentlyActive(now time.Time) bool {
++	ld := s.lastData.Load()
++	return ld != 0 && now.UnixNano()-ld < int64(tsBusyFor)
++}
++
++func (s *tsSession) closePath(path uint8) {
++	if path >= tsMaxPaths {
++		return
++	}
++	s.pathMu.Lock()
++	defer s.pathMu.Unlock()
++	s.sendPath[path].open = false
++	var next []uint8
++	for i := 0; i < tsMaxPaths; i++ {
++		if s.sendPath[i].open {
++			next = append(next, uint8(i))
++		}
++	}
++	if len(next) > 0 {
++		s.active.Store(next)
++		if !tsIsActive(next, uint8(s.steady.Load())) {
++			s.steady.Store(uint32(next[0]))
++		}
++	}
++}
++
 +func (s *tsSession) encodeFecCfg() (tsOutPacket, bool) {
 +	if !s.fecOn {
 +		return tsOutPacket{}, false
@@ -1124,9 +1172,12 @@ index 0000000..f600807
 +	} else if k > fecMaxGenK {
 +		k = fecMaxGenK
 +	}
-+	p := loss
-+	if symbols > 0 {
-+		p = wilsonUpper(loss, symbols, 1.645)
++	p := 0.0
++	if loss > 0 {
++		p = loss
++		if symbols >= tsFecMinWilsonSamples {
++			p = wilsonUpper(loss, symbols, 1.645)
++		}
 +	}
 +	r := fecRepairsFor(p, k, s.fecTarget, s.fecMin, s.fecGen)
 +	if r > 255 {
@@ -1443,14 +1494,16 @@ index 0000000..f600807
 +
 +type tsClientPacketConn struct {
 +	conns      []net.PacketConn
++	remoteMu   sync.RWMutex
 +	remoteAddr net.Addr
 +	sess       *tsSession
 +	autoCal    bool
 +
-+	recvCh  chan tsDeliveredPkt
-+	readDL  *tsDeadlineState
-+	closeCh chan struct{}
-+	once    sync.Once
++	alivePaths atomic.Int32
++	recvCh     chan tsDeliveredPkt
++	readDL     *tsDeadlineState
++	closeCh    chan struct{}
++	once       sync.Once
 +
 +	writeMu sync.Mutex
 +}
@@ -1490,10 +1543,11 @@ index 0000000..f600807
 +		remoteAddr: remoteAddr,
 +		sess:       sess,
 +		autoCal:    autoCal,
-+		recvCh:     make(chan tsDeliveredPkt, 1024),
++		recvCh:     make(chan tsDeliveredPkt, 2048),
 +		readDL:     newTsDeadlineState(),
 +		closeCh:    make(chan struct{}),
 +	}
++	c.alivePaths.Store(int32(len(conns)))
 +	for i, conn := range conns {
 +		if u, ok := conn.(interface{ SetReadBuffer(int) error }); ok {
 +			tsGrowSocketBuffer(u.SetReadBuffer, tsClientSocketBuffer)
@@ -1510,17 +1564,49 @@ index 0000000..f600807
 +	return c, nil
 +}
 +
-+func (c *tsClientPacketConn) sendOnPath(path uint8, wire []byte) {
++func (c *tsClientPacketConn) getRemoteAddr() net.Addr {
++	c.remoteMu.RLock()
++	addr := c.remoteAddr
++	c.remoteMu.RUnlock()
++	return addr
++}
++
++func (c *tsClientPacketConn) setRemoteAddr(addr net.Addr) {
++	if addr == nil {
++		return
++	}
++	c.remoteMu.RLock()
++	same := c.remoteAddr != nil && c.remoteAddr.String() == addr.String()
++	c.remoteMu.RUnlock()
++	if same {
++		return
++	}
++	c.remoteMu.Lock()
++	c.remoteAddr = addr
++	c.remoteMu.Unlock()
++}
++
++func (c *tsClientPacketConn) sendOnPathTo(path uint8, wire []byte, dst net.Addr) error {
 +	idx := int(path)
 +	if idx < 0 || idx >= len(c.conns) {
 +		idx = 0
 +	}
-+	_, _ = c.conns[idx].WriteTo(wire, c.remoteAddr)
++	if dst == nil {
++		dst = c.getRemoteAddr()
++	}
++	_, err := c.conns[idx].WriteTo(wire, dst)
++	return err
++}
++
++func (c *tsClientPacketConn) sendOnPath(path uint8, wire []byte) {
++	_ = c.sendOnPathTo(path, wire, c.getRemoteAddr())
 +}
 +
 +func (c *tsClientPacketConn) readLoop(path uint8, conn net.PacketConn) {
 +	buf := make([]byte, 4096)
 +	decBuf := make([]byte, 4096)
++	consecErr := 0
++	backoff := time.Millisecond
 +	for {
 +		n, _, err := conn.ReadFrom(buf)
 +		if err != nil {
@@ -1528,20 +1614,48 @@ index 0000000..f600807
 +			case <-c.closeCh:
 +				return
 +			default:
-+				if errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) {
-+					return
-+				}
-+				continue
 +			}
++			if errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) {
++				c.sess.closePath(path)
++				if c.alivePaths.Add(-1) <= 0 {
++					_ = c.Close()
++				}
++				return
++			}
++			consecErr++
++			if consecErr >= tsReadErrMaxConsec {
++				c.sess.closePath(path)
++				if c.alivePaths.Add(-1) <= 0 {
++					_ = c.Close()
++				}
++				return
++			}
++			timer := time.NewTimer(backoff)
++			select {
++			case <-c.closeCh:
++				timer.Stop()
++				return
++			case <-timer.C:
++			}
++			if backoff < tsReadErrMaxBackoff {
++				backoff *= 2
++				if backoff > tsReadErrMaxBackoff {
++					backoff = tsReadErrMaxBackoff
++				}
++			}
++			continue
 +		}
++		consecErr = 0
++		backoff = time.Millisecond
 +		plain, ok := c.sess.crypto.open(buf[:n], decBuf)
 +		if !ok {
 +			continue
 +		}
-+		pkts := c.sess.handleDecoded(plain, c.remoteAddr, c.sendOnPath)
++		ra := c.getRemoteAddr()
++		pkts := c.sess.handleDecoded(plain, ra, c.sendOnPath)
 +		for _, p := range pkts {
 +			select {
-+			case c.recvCh <- tsDeliveredPkt{data: p, addr: c.remoteAddr}:
++			case c.recvCh <- tsDeliveredPkt{data: p, addr: ra}:
 +			case <-c.closeCh:
 +				return
 +			default:
@@ -1584,9 +1698,11 @@ index 0000000..f600807
 +			for _, a := range c.sess.encodeAcks() {
 +				c.sendOnPath(a.path, a.wire)
 +			}
-+		case <-cfgTick.C:
-+			if pkt, ok := c.sess.encodeFecCfg(); ok {
-+				c.sendOnPath(pkt.path, pkt.wire)
++		case now := <-cfgTick.C:
++			if c.sess.recentlyActive(now) {
++				if pkt, ok := c.sess.encodeFecCfg(); ok {
++					c.sendOnPath(pkt.path, pkt.wire)
++				}
 +			}
 +		}
 +	}
@@ -1594,7 +1710,8 @@ index 0000000..f600807
 +
 +func (c *tsClientPacketConn) probeWait() time.Duration {
 +	w := 600 * time.Millisecond
-+	if rtt := c.sess.est[0].getMinRTT(); rtt > 0 && 3*rtt > w {
++	p := c.sess.pickPath()
++	if rtt := c.sess.est[p].getMinRTT(); rtt > 0 && 3*rtt > w {
 +		w = 3 * rtt
 +	}
 +	if w > 2*time.Second {
@@ -1614,18 +1731,36 @@ index 0000000..f600807
 +		c.sess.probeMu.Unlock()
 +	}()
 +
-+	body := make([]byte, 5+len(specs)*3)
-+	binary.BigEndian.PutUint32(body[0:4], round)
-+	body[4] = uint8(len(specs))
-+	for i, sp := range specs {
-+		off := 5 + i*3
-+		binary.BigEndian.PutUint16(body[off:off+2], sp.WireSize)
-+		body[off+2] = sp.Count
-+	}
-+	w := c.sess.sealFrame(0, tsFrameProbeReq, body, 0)
-+	c.sendOnPath(0, w)
-+
++	path := c.sess.pickPath()
 +	counts := make(map[uint16]int)
++	var body [8]byte
++	binary.BigEndian.PutUint32(body[0:4], round)
++	body[4] = 1
++	body[7] = 1
++	for i, sp := range specs {
++		binary.BigEndian.PutUint16(body[5:7], sp.WireSize)
++		padTo := int(sp.WireSize) - tsWireWrapOvh
++		for j := uint8(0); j < sp.Count; j++ {
++			w := c.sess.sealFrame(path, tsFrameProbeReq, body[:], padTo)
++			c.sendOnPath(path, w)
++		}
++		if len(specs) > 2 && i+1 < len(specs) {
++			pace := time.NewTimer(2 * time.Millisecond)
++			select {
++			case <-c.closeCh:
++				pace.Stop()
++				return counts
++			case sz := <-ch:
++				pace.Stop()
++				counts[sz]++
++				if stopOnSize != 0 && sz == stopOnSize {
++					return counts
++				}
++			case <-pace.C:
++			}
++		}
++	}
++
 +	timer := time.NewTimer(wait)
 +	defer timer.Stop()
 +	for {
@@ -1681,7 +1816,7 @@ index 0000000..f600807
 +	var round uint32 = 100
 +	runCalib := func() bool {
 +		baseMax := c.sess.baseMaxWire
-+		minWire := tsTotalBaseOvh + 6
++		minWire := tsTotalBaseOvh + 8
 +		rawSizes := []int{64, 128, 256, 320, 384, 448, 512, 576, 704, 896, 1152, 1400}
 +		sizes := make([]uint16, 0, len(rawSizes))
 +		for _, sz := range rawSizes {
@@ -1834,6 +1969,8 @@ index 0000000..f600807
 +			if win.Lo-1 >= 512 {
 +				maxWire = win.Lo - 1
 +				win = tsWindow{}
++			} else {
++				return false
 +			}
 +		} else {
 +			if !baseMaxChecked {
@@ -1903,8 +2040,9 @@ index 0000000..f600807
 +	binary.BigEndian.PutUint16(body[2:4], uint16(w.Hi))
 +	binary.BigEndian.PutUint16(body[4:6], uint16(maxWire))
 +	padTo := tsPadPlainLen(tsFrameHdrLen+6, w, maxWire)
++	p := c.sess.pickPath()
 +	for i := 0; i < 2; i++ {
-+		c.sendOnPath(0, c.sess.sealFrame(0, tsFrameShapeCfg, body[:], padTo))
++		c.sendOnPath(p, c.sess.sealFrame(p, tsFrameShapeCfg, body[:], padTo))
 +	}
 +}
 +
@@ -1965,12 +2103,36 @@ index 0000000..f600807
 +		return 0, net.ErrClosed
 +	default:
 +	}
++	if addr != nil {
++		c.setRemoteAddr(addr)
++	}
++	dst := addr
++	if dst == nil {
++		dst = c.getRemoteAddr()
++	}
 +	pkts := c.sess.sealDataAndFEC(p)
++	var firstErr error
++	sentAny := false
 +	c.writeMu.Lock()
 +	for _, pkt := range pkts {
-+		c.sendOnPath(pkt.path, pkt.wire)
++		if err := c.sendOnPathTo(pkt.path, pkt.wire, dst); err != nil {
++			if firstErr == nil {
++				firstErr = err
++			}
++			if errors.Is(err, net.ErrClosed) {
++				c.sess.closePath(pkt.path)
++			}
++		} else {
++			sentAny = true
++		}
 +	}
 +	c.writeMu.Unlock()
++	if firstErr != nil && (!sentAny || len(c.conns) == 1) {
++		if len(c.conns) == 1 && errors.Is(firstErr, net.ErrClosed) {
++			_ = c.Close()
++		}
++		return 0, firstErr
++	}
 +	return len(p), nil
 +}
 +
@@ -1997,7 +2159,13 @@ index 0000000..f600807
 +	return nil
 +}
 +func (c *tsClientPacketConn) SetWriteDeadline(t time.Time) error {
-+	return c.conns[0].SetWriteDeadline(t)
++	var err error
++	for _, conn := range c.conns {
++		if e := conn.SetWriteDeadline(t); e != nil && err == nil {
++			err = e
++		}
++	}
++	return err
 +}
 +
 +// --- Server PacketConn ---
@@ -2052,7 +2220,7 @@ index 0000000..f600807
 +		maxWire:   maxWire,
 +		sessions:  make(map[uint32]*tsSession),
 +		byCanon:   make(map[string]*tsSession),
-+		recvCh:    make(chan tsDeliveredPkt, 2048),
++		recvCh:    make(chan tsDeliveredPkt, 4096),
 +		readDL:    newTsDeadlineState(),
 +		closeCh:   make(chan struct{}),
 +	}
@@ -2112,6 +2280,7 @@ index 0000000..f600807
 +func (s *tsServerPacketConn) readLoop() {
 +	buf := make([]byte, 4096)
 +	decBuf := make([]byte, 4096)
++	backoff := time.Millisecond
 +	for {
 +		n, srcAddr, err := s.conn.ReadFrom(buf)
 +		if err != nil {
@@ -2119,12 +2288,26 @@ index 0000000..f600807
 +			case <-s.closeCh:
 +				return
 +			default:
-+				if errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) {
-+					return
-+				}
-+				continue
 +			}
++			if errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) {
++				return
++			}
++			timer := time.NewTimer(backoff)
++			select {
++			case <-s.closeCh:
++				timer.Stop()
++				return
++			case <-timer.C:
++			}
++			if backoff < tsReadErrMaxBackoff {
++				backoff *= 2
++				if backoff > tsReadErrMaxBackoff {
++					backoff = tsReadErrMaxBackoff
++				}
++			}
++			continue
 +		}
++		backoff = time.Millisecond
 +		plain, ok := s.crypto.open(buf[:n], decBuf)
 +		if !ok || len(plain) < tsFrameHdrLen {
 +			continue
@@ -2183,6 +2366,10 @@ index 0000000..f600807
 +
 +	snapshot := func() []*tsSession {
 +		s.mu.RLock()
++		if len(s.sessions) == 0 {
++			s.mu.RUnlock()
++			return nil
++		}
 +		list := make([]*tsSession, 0, len(s.sessions))
 +		for _, sess := range s.sessions {
 +			list = append(list, sess)
@@ -2237,9 +2424,12 @@ index 0000000..f600807
 +				}
 +			}
 +			s.sendBatch(batch)
-+		case <-cfgTick.C:
++		case now := <-cfgTick.C:
 +			var batch []tsBatchTarget
 +			for _, sess := range snapshot() {
++				if !sess.recentlyActive(now) {
++					continue
++				}
 +				if pkt, ok := sess.encodeFecCfg(); ok {
 +					if dst := s.resolveSessionAddr(sess, pkt.path); dst != nil {
 +						batch = append(batch, tsBatchTarget{wire: pkt.wire, addr: dst})
@@ -3125,7 +3315,7 @@ new file mode 100644
 index 0000000..d0f15d6
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/proto.go
-@@ -0,0 +1,593 @@
+@@ -0,0 +1,594 @@
 +package tsubasa
 +
 +import (
@@ -3364,8 +3554,9 @@ index 0000000..d0f15d6
 +	if windowHitsMTU {
 +		target = win.Lo - 1 - repairMargin
 +	}
++	const tsMinFragChunk = 256
 +	perChunk := target - fragOvh
-+	if perChunk <= 0 {
++	if perChunk < tsMinFragChunk {
 +		return []tsChunk{{off: 0, length: appLen, frag: false, padToPlain: wire - tsWireWrapOvh}}
 +	}
 +
@@ -3724,7 +3915,7 @@ new file mode 100644
 index 0000000..1a6a0e6
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/tsubasa_test.go
-@@ -0,0 +1,701 @@
+@@ -0,0 +1,1093 @@
 +package tsubasa
 +
 +import (
@@ -4425,6 +4616,398 @@ index 0000000..1a6a0e6
 +	if withHarq < 195 {
 +		t.Fatalf("expected FEC+HARQ >= 195/200 under bursty loss, got %d/200", withHarq)
 +	}
++}
++
++type errInjectConn struct {
++	local   net.Addr
++	recv    chan tsDeliveredPkt
++	closeCh chan struct{}
++	once    sync.Once
++
++	mu      sync.Mutex
++	readErr error
++	onWrite func(p []byte, to net.Addr) (int, error)
++	reads   atomic.Int64
++}
++
++func newErrInjectConn(addr string) *errInjectConn {
++	return &errInjectConn{
++		local:   &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 42000},
++		recv:    make(chan tsDeliveredPkt, 128),
++		closeCh: make(chan struct{}),
++	}
++}
++
++func (c *errInjectConn) ReadFrom(p []byte) (int, net.Addr, error) {
++	c.reads.Add(1)
++	c.mu.Lock()
++	err := c.readErr
++	c.mu.Unlock()
++	if err != nil {
++		return 0, nil, err
++	}
++	select {
++	case <-c.closeCh:
++		return 0, nil, net.ErrClosed
++	case pkt := <-c.recv:
++		return copy(p, pkt.data), pkt.addr, nil
++	}
++}
++
++func (c *errInjectConn) WriteTo(p []byte, addr net.Addr) (int, error) {
++	select {
++	case <-c.closeCh:
++		return 0, net.ErrClosed
++	default:
++	}
++	c.mu.Lock()
++	fn := c.onWrite
++	c.mu.Unlock()
++	if fn != nil {
++		return fn(p, addr)
++	}
++	return len(p), nil
++}
++
++func (c *errInjectConn) Close() error {
++	c.once.Do(func() { close(c.closeCh) })
++	return nil
++}
++
++func (c *errInjectConn) LocalAddr() net.Addr                { return c.local }
++func (c *errInjectConn) SetDeadline(t time.Time) error      { return nil }
++func (c *errInjectConn) SetReadDeadline(t time.Time) error  { return nil }
++func (c *errInjectConn) SetWriteDeadline(t time.Time) error { return nil }
++
++func TestTsubasaSocketErrorPropagationAndBackoff(t *testing.T) {
++	// 1. Underlying socket Close() must propagate net.ErrClosed to both WriteTo and ReadFrom.
++	c1 := newErrInjectConn("127.0.0.1:42001")
++	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 443}
++	cli1, err := WrapClientPacketConnTsubasa([]net.PacketConn{c1}, remote, TsubasaOptions{Password: "err-pass", Window: "none"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer cli1.Close()
++
++	_ = c1.Close()
++	buf := make([]byte, 2048)
++	_ = cli1.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
++	if _, _, rerr := cli1.ReadFrom(buf); !errors.Is(rerr, net.ErrClosed) {
++		t.Fatalf("expected ReadFrom to return net.ErrClosed after socket close, got %v", rerr)
++	}
++	if _, werr := cli1.WriteTo([]byte("after-close"), remote); !errors.Is(werr, net.ErrClosed) {
++		t.Fatalf("expected WriteTo to return net.ErrClosed after socket close, got %v", werr)
++	}
++
++	// 2. Persistent non-ErrClosed read error must back off (no tight spin) and close client.
++	c2 := newErrInjectConn("127.0.0.1:42002")
++	cli2, err := WrapClientPacketConnTsubasa([]net.PacketConn{c2}, remote, TsubasaOptions{Password: "err-pass", Window: "none"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer cli2.Close()
++
++	c2.mu.Lock()
++	c2.readErr = errors.New("network is down")
++	c2.mu.Unlock()
++	c2.recv <- tsDeliveredPkt{data: []byte("x"), addr: remote}
++
++	_ = cli2.SetReadDeadline(time.Now().Add(time.Second))
++	if _, _, rerr := cli2.ReadFrom(buf); !errors.Is(rerr, net.ErrClosed) {
++		t.Fatalf("expected ReadFrom to return net.ErrClosed after persistent read error, got %v", rerr)
++	}
++	if reads := c2.reads.Load(); reads > 50 {
++		t.Fatalf("readLoop spun excessively on persistent error: %d reads", reads)
++	}
++}
++
++func TestTsubasaZeroLossFECAndSparseScaling(t *testing.T) {
++	var c2sWire atomic.Int64
++	cRaw, sRaw := newImpairedPair(func(pkt []byte, _ net.Addr) bool {
++		c2sWire.Add(1)
++		return false
++	}, nil)
++	opts := TsubasaOptions{Password: "fec-scale-pass", Window: "none"}
++	srv, err := WrapServerPacketConnTsubasa(sRaw, opts)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer srv.Close()
++	cli, err := WrapClientPacketConnTsubasa([]net.PacketConn{cRaw}, sRaw.LocalAddr(), opts)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer cli.Close()
++	go func() {
++		buf := make([]byte, 2048)
++		for {
++			if _, _, err := srv.ReadFrom(buf); err != nil {
++				return
++			}
++		}
++	}()
++
++	// 1. At 0% loss startup, redundancy must remain at fecMin (1), not jump to 8.
++	_, _ = cli.WriteTo([]byte("hello"), sRaw.LocalAddr())
++	time.Sleep(100 * time.Millisecond)
++	tc := cli.(*tsClientPacketConn)
++	tc.sess.fecMu.Lock()
++	rStartup := tc.sess.redundancy
++	tc.sess.fecMu.Unlock()
++	if rStartup != 1 {
++		t.Fatalf("0%% loss startup redundancy = %d, want 1", rStartup)
++	}
++
++	c2sWire.Store(0)
++	for i := 0; i < 10; i++ {
++		_, _ = cli.WriteTo([]byte("sparse-zero"), sRaw.LocalAddr())
++		time.Sleep(20 * time.Millisecond)
++	}
++	time.Sleep(30 * time.Millisecond)
++	if got := c2sWire.Load(); got > 25 {
++		t.Fatalf("0%% loss 10 sparse pkts emitted %d wire pkts, want <= 25", got)
++	}
++
++	// 2. Even when full-gen redundancy is ramped to 8, k=1 sparse flushes must scale down to 1 repair (2x, not 9x).
++	tc.sess.fecMu.Lock()
++	tc.sess.redundancy = 8
++	tc.sess.fecMu.Unlock()
++	c2sWire.Store(0)
++	for i := 0; i < 10; i++ {
++		_, _ = cli.WriteTo([]byte("sparse-r8"), sRaw.LocalAddr())
++		time.Sleep(20 * time.Millisecond)
++	}
++	time.Sleep(30 * time.Millisecond)
++	if got := c2sWire.Load(); got > 25 {
++		t.Fatalf("r=8 10 sparse k=1 pkts emitted %d wire pkts, want <= 25", got)
++	}
++}
++
++func TestTsubasaMinFragChunkFloor(t *testing.T) {
++	// Pathological low window at MTU must not produce 1-4 byte micro-fragments.
++	for _, lo := range []int{62, 65, 128, 256} {
++		chunks := tsPlanChunks(1200, true, tsWindow{Lo: lo, Hi: 1452}, 1452)
++		if len(chunks) != 1 || chunks[0].frag {
++			t.Fatalf("win={%d,1452}: expected unfragmented fallback, got %d chunks (frag=%v)", lo, len(chunks), chunks[0].frag)
++		}
++	}
++}
++
++func TestTsubasaClientWriteToHonorsAddr(t *testing.T) {
++	raw := newErrInjectConn("127.0.0.1:42010")
++	var mu sync.Mutex
++	var dsts []string
++	raw.onWrite = func(p []byte, to net.Addr) (int, error) {
++		mu.Lock()
++		dsts = append(dsts, to.String())
++		mu.Unlock()
++		return len(p), nil
++	}
++	initAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 443}
++	hoppedAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 25000}
++	cli, err := WrapClientPacketConnTsubasa([]net.PacketConn{raw}, initAddr, TsubasaOptions{Password: "addr-pass", Window: "none"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer cli.Close()
++
++	if _, err := cli.WriteTo([]byte("hop-pkt"), hoppedAddr); err != nil {
++		t.Fatal(err)
++	}
++	mu.Lock()
++	defer mu.Unlock()
++	if len(dsts) == 0 || dsts[0] != hoppedAddr.String() {
++		t.Fatalf("WriteTo sent to %v, want %s", dsts, hoppedAddr.String())
++	}
++}
++
++func TestTsubasaIdleControlSilence(t *testing.T) {
++	var c2sCount, s2cCount atomic.Int64
++	cRaw, sRaw := newImpairedPair(
++		func(pkt []byte, _ net.Addr) bool { c2sCount.Add(1); return false },
++		func(pkt []byte, _ net.Addr) bool { s2cCount.Add(1); return false },
++	)
++	opts := TsubasaOptions{Password: "idle-pass", Window: "none"}
++	srv, err := WrapServerPacketConnTsubasa(sRaw, opts)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer srv.Close()
++	cli, err := WrapClientPacketConnTsubasa([]net.PacketConn{cRaw}, sRaw.LocalAddr(), opts)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer cli.Close()
++
++	_, _ = cli.WriteTo([]byte("init"), sRaw.LocalAddr())
++	buf := make([]byte, 2048)
++	_, addr, err := srv.ReadFrom(buf)
++	if err != nil {
++		t.Fatal(err)
++	}
++	_, _ = srv.WriteTo([]byte("ack"), addr)
++	_, _, _ = cli.ReadFrom(buf)
++
++	// Wait past tsBusyFor (2s) so session enters idle state
++	time.Sleep(tsBusyFor + 250*time.Millisecond)
++	c2sCount.Store(0)
++	s2cCount.Store(0)
++	time.Sleep(1200 * time.Millisecond)
++	if c2s, s2c := c2sCount.Load(), s2cCount.Load(); c2s != 0 || s2c != 0 {
++		t.Fatalf("expected 0 control packets while idle, got c2s=%d s2c=%d", c2s, s2c)
++	}
++
++	// After client closes, server must also send 0 packets to dead client
++	_ = cli.Close()
++	s2cCount.Store(0)
++	time.Sleep(1200 * time.Millisecond)
++	if s2c := s2cCount.Load(); s2c != 0 {
++		t.Fatalf("expected 0 server packets after client close, got %d", s2c)
++	}
++}
++
++func TestTsubasaCalibUplinkWindowAndFailover(t *testing.T) {
++	// 1. Uplink-only drop window [400, 600] must be detected by bidirectional calibration.
++	cRaw, sRaw := newImpairedPair(
++		func(pkt []byte, _ net.Addr) bool { return len(pkt) >= 400 && len(pkt) <= 600 },
++		nil,
++	)
++	srv, err := WrapServerPacketConnTsubasa(sRaw, TsubasaOptions{Password: "up-pass", Window: "none"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer srv.Close()
++	cli, err := WrapClientPacketConnTsubasa([]net.PacketConn{cRaw}, sRaw.LocalAddr(), TsubasaOptions{Password: "up-pass", Window: "auto"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer cli.Close()
++
++	_, _ = cli.WriteTo([]byte("hi"), sRaw.LocalAddr())
++	buf := make([]byte, 2048)
++	_, addr, err := srv.ReadFrom(buf)
++	if err != nil {
++		t.Fatal(err)
++	}
++	_, _ = srv.WriteTo([]byte("ok"), addr)
++	_, _, _ = cli.ReadFrom(buf)
++
++	tc := cli.(*tsClientPacketConn)
++	deadline := time.Now().Add(15 * time.Second)
++	for time.Now().Before(deadline) {
++		w, _ := tc.sess.getWindow()
++		if w.active() && w.Lo >= 390 && w.Lo <= 410 && w.Hi >= 590 && w.Hi <= 610 {
++			// Verify 450B uplink packets now pass cleanly
++			payload := bytes.Repeat([]byte("U"), 450)
++			for i := 0; i < 5; i++ {
++				_, _ = cli.WriteTo(payload, sRaw.LocalAddr())
++			}
++			got := 0
++			for got < 5 {
++				_ = srv.SetReadDeadline(time.Now().Add(time.Second))
++				n, _, err := srv.ReadFrom(buf)
++				if err != nil {
++					break
++				}
++				if n == 450 {
++					got++
++				}
++			}
++			if got != 5 {
++				t.Fatalf("after uplink calibration, expected 5/5 450B packets, got %d/5", got)
++			}
++			return
++		}
++		time.Sleep(100 * time.Millisecond)
++	}
++	w, _ := tc.sess.getWindow()
++	t.Fatalf("uplink-only drop window [400,600] not calibrated: got %+v", w)
++}
++
++func TestTsubasaCalibMultipathAfterPath0Death(t *testing.T) {
++	c0, s0 := newImpairedPair(func([]byte, net.Addr) bool { return true }, func([]byte, net.Addr) bool { return true })
++	c1, s1 := newImpairedPair(nil, func(pkt []byte, _ net.Addr) bool { return len(pkt) >= 400 && len(pkt) <= 600 })
++	c1.local = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 41013}
++	s1.peer = c1
++	// Route s0 writes to c1 when addressed to c1, and s1 reads into s0
++	s0.dropFn = func(pkt []byte, to net.Addr) bool {
++		if to.String() == c1.local.String() {
++			if len(pkt) >= 400 && len(pkt) <= 600 {
++				return true
++			}
++			cp := make([]byte, len(pkt))
++			copy(cp, pkt)
++			select {
++			case c1.recvCh <- tsDeliveredPkt{data: cp, addr: s0.local}:
++			default:
++			}
++			return true
++		}
++		return true
++	}
++	go func() {
++		buf := make([]byte, 4096)
++		for {
++			n, addr, err := s1.ReadFrom(buf)
++			if err != nil {
++				return
++			}
++			cp := make([]byte, n)
++			copy(cp, buf[:n])
++			select {
++			case s0.recvCh <- tsDeliveredPkt{data: cp, addr: addr}:
++			case <-s0.closeCh:
++				return
++			}
++		}
++	}()
++	defer s1.Close()
++
++	srv, err := WrapServerPacketConnTsubasa(s0, TsubasaOptions{Password: "mp-cal-pass", Window: "none"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer srv.Close()
++	cli, err := WrapClientPacketConnTsubasa([]net.PacketConn{c0, c1}, s0.LocalAddr(), TsubasaOptions{Password: "mp-cal-pass", Window: "auto"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer cli.Close()
++
++	go func() {
++		buf := make([]byte, 2048)
++		for {
++			n, addr, err := srv.ReadFrom(buf)
++			if err != nil {
++				return
++			}
++			_, _ = srv.WriteTo(buf[:n], addr)
++		}
++	}()
++
++	// Drive traffic so client detects path 0 dead and fails over to path 1
++	buf := make([]byte, 2048)
++	for i := 0; i < 35; i++ {
++		_, _ = cli.WriteTo([]byte("mp-failover"), s0.LocalAddr())
++		time.Sleep(50 * time.Millisecond)
++		_ = cli.SetReadDeadline(time.Now().Add(10 * time.Millisecond))
++		_, _, _ = cli.ReadFrom(buf)
++	}
++
++	tc := cli.(*tsClientPacketConn)
++	if tc.sess.pickPath() != 1 {
++		t.Fatalf("expected failover to path 1, got path %d", tc.sess.pickPath())
++	}
++	deadline := time.Now().Add(20 * time.Second)
++	for time.Now().Before(deadline) {
++		w, _ := tc.sess.getWindow()
++		if w.active() && w.Lo >= 390 && w.Lo <= 410 && w.Hi >= 590 && w.Hi <= 610 {
++			return
++		}
++		time.Sleep(100 * time.Millisecond)
++	}
++	w, _ := tc.sess.getWindow()
++	t.Fatalf("calibration failed after path 0 death on path 1: got %+v", w)
 +}
 diff --git a/transport/tuic/common/congestion.go b/transport/tuic/common/congestion.go
 index 4ab5cc7..3e34a89 100644
