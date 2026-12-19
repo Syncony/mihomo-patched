@@ -42,7 +42,7 @@ jobs:
         run: |
           SHA=$(git rev-parse --short HEAD)
           # Patch content is part of the version, so a patch change rebuilds even when upstream did not move.
-          PATCHES=$(cat ../self/patches/*.patch | sha256sum | cut -c1-7)
+          PATCHES=$(cat ../self/patches/*.patch ../self/patches/sing-quic/hysteria2/congestion/* | sha256sum | cut -c1-7)
           VERSION="alpha-${SHA}-p${PATCHES}"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           if gh release view "${VERSION}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
@@ -66,10 +66,23 @@ jobs:
           go-version: '1.26'
           cache-dependency-path: src/go.sum
 
+      - name: Patch sing-quic Brutal
+        if: steps.ver.outputs.exists == 'false'
+        working-directory: src
+        run: |
+          go mod download github.com/metacubex/sing-quic
+          SING_QUIC_DIR=$(go list -m -f '{{.Dir}}' github.com/metacubex/sing-quic)
+          rm -rf ../sing-quic-patched
+          cp -a "${SING_QUIC_DIR}" ../sing-quic-patched
+          chmod -R u+w ../sing-quic-patched
+          cp ../self/patches/sing-quic/hysteria2/congestion/brutal.go ../sing-quic-patched/hysteria2/congestion/brutal.go
+          cp ../self/patches/sing-quic/hysteria2/congestion/brutal_test.go ../sing-quic-patched/hysteria2/congestion/brutal_test.go
+          go mod edit -replace github.com/metacubex/sing-quic=../sing-quic-patched
+
       - name: Test patched packages
         if: steps.ver.outputs.exists == 'false'
         working-directory: src
-        run: go test -race -count=1 ./component/tls/... ./adapter/outbound/ ./constant/ ./transport/hysteria/tsubasa/...
+        run: go test -race -count=1 ./component/tls/... ./adapter/outbound/ ./constant/ ./transport/hysteria/tsubasa/... ./transport/tuic/congestion_v2/... github.com/metacubex/sing-quic/hysteria2/congestion
 
       - name: Build
         if: steps.ver.outputs.exists == 'false'

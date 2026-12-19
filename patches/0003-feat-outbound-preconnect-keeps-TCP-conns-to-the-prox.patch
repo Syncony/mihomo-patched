@@ -1,7 +1,7 @@
-From d0acc86df8b84588dfafa2c6058e8feac02e0fd3 Mon Sep 17 00:00:00 2001
+From 9b3171e0e60cca2d6fb8920dd756ca6c7cc4d655 Mon Sep 17 00:00:00 2001
 From: Syncony <110027245+Syncony@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 13:40:01 +0800
-Subject: [PATCH] feat(outbound): preconnect keeps TCP conns to the proxy
+Subject: [PATCH 3/4] feat(outbound): preconnect keeps TCP conns to the proxy
  server warm
 
 Add a preconnect: N option to every proxy (capped at 32). While the
@@ -28,12 +28,13 @@ in-flight dials and drain the pool immediately.
 ---
  adapter/adapter.go                   |   3 +-
  adapter/outbound/base.go             |  23 +-
- adapter/outbound/warm.go             | 541 +++++++++++++++++++++++++++
- adapter/outbound/warm_probe_other.go |  94 +++++
- adapter/outbound/warm_probe_unix.go  |  43 +++
- adapter/outbound/warm_test.go        | 570 +++++++++++++++++++++++++++
+ adapter/outbound/gost_relay.go       |   3 +-
+ adapter/outbound/warm.go             | 544 +++++++++++++++++++++
+ adapter/outbound/warm_probe_other.go |  94 ++++
+ adapter/outbound/warm_probe_unix.go  |  43 ++
+ adapter/outbound/warm_test.go        | 680 +++++++++++++++++++++++++++
  constant/healthcheck.go              |  16 +
- 7 files changed, 1288 insertions(+), 2 deletions(-)
+ 8 files changed, 1403 insertions(+), 3 deletions(-)
  create mode 100644 adapter/outbound/warm.go
  create mode 100644 adapter/outbound/warm_probe_other.go
  create mode 100644 adapter/outbound/warm_probe_unix.go
@@ -122,12 +123,26 @@ index d6942ba..e0954e6 100644
  	proxy := &autoCloseProxyAdapter{
  		ProxyAdapter: adapter,
  	}
+diff --git a/adapter/outbound/gost_relay.go b/adapter/outbound/gost_relay.go
+index 2eb92c8..49e0ae8 100644
+--- a/adapter/outbound/gost_relay.go
++++ b/adapter/outbound/gost_relay.go
+@@ -98,7 +98,8 @@ func NewGostRelay(option GostRelayOption) (*GostRelay, error) {
+ 		option: &option,
+ 	}
+ 
+-	relay.dialer = gost.NewRelayDialer(option.NewDialer(relay.DialOptions()), &gost.RelayOption{
++	relay.Base.dialer = option.NewDialer(relay.DialOptions())
++	relay.dialer = gost.NewRelayDialer(relay.Base.dialer, &gost.RelayOption{
+ 		Server:            option.Server,
+ 		Port:              option.Port,
+ 		Forward:           option.Forward,
 diff --git a/adapter/outbound/warm.go b/adapter/outbound/warm.go
 new file mode 100644
-index 0000000..e6fda89
+index 0000000..0a626e6
 --- /dev/null
 +++ b/adapter/outbound/warm.go
-@@ -0,0 +1,541 @@
+@@ -0,0 +1,544 @@
 +package outbound
 +
 +import (
@@ -273,6 +288,9 @@ index 0000000..e6fda89
 +}
 +
 +func (w *warmDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
 +	if !isTCPNetwork(network) {
 +		return w.Dialer.DialContext(ctx, network, address)
 +	}
@@ -671,7 +689,7 @@ index 0000000..e6fda89
 +}
 diff --git a/adapter/outbound/warm_probe_other.go b/adapter/outbound/warm_probe_other.go
 new file mode 100644
-index 0000000..3c723a6
+index 0000000..db69f59
 --- /dev/null
 +++ b/adapter/outbound/warm_probe_other.go
 @@ -0,0 +1,94 @@
@@ -771,7 +789,7 @@ index 0000000..3c723a6
 +}
 diff --git a/adapter/outbound/warm_probe_unix.go b/adapter/outbound/warm_probe_unix.go
 new file mode 100644
-index 0000000..64f8b85
+index 0000000..4962757
 --- /dev/null
 +++ b/adapter/outbound/warm_probe_unix.go
 @@ -0,0 +1,43 @@
@@ -820,10 +838,10 @@ index 0000000..64f8b85
 +}
 diff --git a/adapter/outbound/warm_test.go b/adapter/outbound/warm_test.go
 new file mode 100644
-index 0000000..ac46950
+index 0000000..c2aa6d4
 --- /dev/null
 +++ b/adapter/outbound/warm_test.go
-@@ -0,0 +1,570 @@
+@@ -0,0 +1,680 @@
 +package outbound
 +
 +import (
@@ -1392,6 +1410,116 @@ index 0000000..ac46950
 +			t.Fatalf("backoff was not cleared by direct dial (conns=%d, errStreak=%d)", n, streak)
 +		}
 +		time.Sleep(10 * time.Millisecond)
++	}
++}
++
++func TestWarmDialerRespectsCanceledContext(t *testing.T) {
++	addr := startTestTCPServer(t, func(c net.Conn) {
++		defer c.Close()
++		_, _ = io.Copy(io.Discard, c)
++	})
++	base := &stubDialer{}
++	w := newWarmDialer(base, &BasicOption{Preconnect: 2}).(*warmDialer)
++	defer w.Close()
++
++	c0, err := w.DialContext(context.Background(), "tcp", addr)
++	if err != nil {
++		t.Fatal(err)
++	}
++	_ = c0.Close()
++
++	deadline := time.Now().Add(2 * time.Second)
++	for {
++		w.mu.Lock()
++		n := len(w.conns)
++		w.mu.Unlock()
++		if n > 0 {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatal("pool did not warm")
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++
++	ctx, cancel := context.WithCancel(context.Background())
++	cancel()
++	c1, err := w.DialContext(ctx, "tcp", addr)
++	if !errors.Is(err, context.Canceled) || c1 != nil {
++		if c1 != nil {
++			_ = c1.Close()
++		}
++		t.Fatalf("expected context.Canceled and nil conn, got conn=%v err=%v", c1 != nil, err)
++	}
++}
++
++func TestGostRelayPreconnectBindsAndCloses(t *testing.T) {
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	accepted := make(chan net.Conn, 16)
++	go func() {
++		for {
++			c, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			accepted <- c
++		}
++	}()
++	tcpAddr := ln.Addr().(*net.TCPAddr)
++	relay, err := NewGostRelay(GostRelayOption{
++		BasicOption: BasicOption{Preconnect: 2},
++		Name:        "test-gost-warm",
++		Server:      "127.0.0.1",
++		Port:        tcpAddr.Port,
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	proxy := NewAutoCloseProxyAdapter(relay)
++	w, ok := relay.Base.dialer.(*warmDialer)
++	if !ok {
++		t.Fatalf("expected Base.dialer to be *warmDialer, got %T", relay.Base.dialer)
++	}
++	w.mu.Lock()
++	boundAddr := w.addr
++	w.mu.Unlock()
++	if boundAddr != relay.addr {
++		t.Fatalf("warmDialer addr=%q, want %q", boundAddr, relay.addr)
++	}
++
++	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
++	_, _ = proxy.DialContext(ctx, &C.Metadata{Host: "example.com", DstPort: 80})
++	cancel()
++
++	var conns []net.Conn
++	timeout := time.After(600 * time.Millisecond)
++	for len(conns) < 3 {
++		select {
++		case c := <-accepted:
++			conns = append(conns, c)
++		case <-timeout:
++			goto doneCollect
++		}
++	}
++doneCollect:
++	if len(conns) < 2 {
++		t.Fatalf("expected warm pool to preconnect, got only %d accepted conns", len(conns))
++	}
++	_ = proxy.Close()
++	time.Sleep(100 * time.Millisecond)
++
++	for i, c := range conns {
++		_ = c.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
++		var b [1]byte
++		_, rerr := c.Read(b[:])
++		_ = c.Close()
++		if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
++			t.Fatalf("pooled conn #%d remained open after proxy.Close()", i)
++		}
 +	}
 +}
 diff --git a/constant/healthcheck.go b/constant/healthcheck.go
