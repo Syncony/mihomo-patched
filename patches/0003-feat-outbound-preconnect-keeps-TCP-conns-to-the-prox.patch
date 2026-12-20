@@ -1,4 +1,4 @@
-From 9b3171e0e60cca2d6fb8920dd756ca6c7cc4d655 Mon Sep 17 00:00:00 2001
+From a6361c9402f28bc51cd0273137f016634871f72c Mon Sep 17 00:00:00 2001
 From: Syncony <110027245+Syncony@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 13:40:01 +0800
 Subject: [PATCH 3/4] feat(outbound): preconnect keeps TCP conns to the proxy
@@ -29,12 +29,13 @@ in-flight dials and drain the pool immediately.
  adapter/adapter.go                   |   3 +-
  adapter/outbound/base.go             |  23 +-
  adapter/outbound/gost_relay.go       |   3 +-
- adapter/outbound/warm.go             | 544 +++++++++++++++++++++
+ adapter/outbound/singmux.go          |  12 +
+ adapter/outbound/warm.go             | 544 +++++++++++++++++++
  adapter/outbound/warm_probe_other.go |  94 ++++
  adapter/outbound/warm_probe_unix.go  |  43 ++
- adapter/outbound/warm_test.go        | 680 +++++++++++++++++++++++++++
+ adapter/outbound/warm_test.go        | 776 +++++++++++++++++++++++++++
  constant/healthcheck.go              |  16 +
- 8 files changed, 1403 insertions(+), 3 deletions(-)
+ 9 files changed, 1511 insertions(+), 3 deletions(-)
  create mode 100644 adapter/outbound/warm.go
  create mode 100644 adapter/outbound/warm_probe_other.go
  create mode 100644 adapter/outbound/warm_probe_unix.go
@@ -137,6 +138,29 @@ index 2eb92c8..49e0ae8 100644
  		Server:            option.Server,
  		Port:              option.Port,
  		Forward:           option.Forward,
+diff --git a/adapter/outbound/singmux.go b/adapter/outbound/singmux.go
+index 57a64c2..7c65f46 100644
+--- a/adapter/outbound/singmux.go
++++ b/adapter/outbound/singmux.go
+@@ -91,6 +91,18 @@ func (s *SingMux) Close() error {
+ 	return s.ProxyAdapter.Close()
+ }
+ 
++func (s *SingMux) bindWarmDialer() {
++	if b, ok := s.ProxyAdapter.(interface{ bindWarmDialer() }); ok {
++		b.bindWarmDialer()
++	}
++}
++
++func (s *SingMux) closeDialer() {
++	if b, ok := s.ProxyAdapter.(interface{ closeDialer() }); ok {
++		b.closeDialer()
++	}
++}
++
+ func NewSingMux(option SingMuxOption, proxy ProxyAdapter) (ProxyAdapter, error) {
+ 	// TODO
+ 	// "TCP Brutal is only supported on Linux-based systems"
 diff --git a/adapter/outbound/warm.go b/adapter/outbound/warm.go
 new file mode 100644
 index 0000000..0a626e6
@@ -838,10 +862,10 @@ index 0000000..4962757
 +}
 diff --git a/adapter/outbound/warm_test.go b/adapter/outbound/warm_test.go
 new file mode 100644
-index 0000000..c2aa6d4
+index 0000000..502c3b5
 --- /dev/null
 +++ b/adapter/outbound/warm_test.go
-@@ -0,0 +1,680 @@
+@@ -0,0 +1,776 @@
 +package outbound
 +
 +import (
@@ -1520,6 +1544,102 @@ index 0000000..c2aa6d4
 +		if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
 +			t.Fatalf("pooled conn #%d remained open after proxy.Close()", i)
 +		}
++	}
++}
++
++func TestSingMuxForwardsWarmDialerBindAndClose(t *testing.T) {
++	// 1. bindWarmDialer() must reach inner proxy through SingMux and disable non-host:port addr.
++	nonHost := &Trojan{
++		Base: NewBase(BaseOption{
++			Name: "tailscale-smux",
++			Addr: "tailscale",
++		}),
++	}
++	opt := BasicOption{Preconnect: 2}
++	nonHost.dialer = opt.NewDialer(nil)
++	wNonHost := nonHost.dialer.(*warmDialer)
++	defer wNonHost.Close()
++
++	mux1, err := NewSingMux(SingMuxOption{Enabled: true, Protocol: "smux"}, nonHost)
++	if err != nil {
++		t.Fatal(err)
++	}
++	_ = NewAutoCloseProxyAdapter(mux1)
++	wNonHost.mu.Lock()
++	disabled := wNonHost.disabled
++	wNonHost.mu.Unlock()
++	if !disabled {
++		t.Fatal("expected SingMux to forward bindWarmDialer() and disable non-host:port addr")
++	}
++
++	// 2. closeDialer() must reach inner proxy through SingMux on Close().
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	go func() {
++		for {
++			c, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			go func(conn net.Conn) {
++				_, _ = io.Copy(io.Discard, conn)
++				_ = conn.Close()
++			}(c)
++		}
++	}()
++	tcpAddr := ln.Addr().(*net.TCPAddr)
++	tr, err := NewTrojan(TrojanOption{
++		BasicOption:    BasicOption{Preconnect: 2},
++		Name:           "trojan-smux-close",
++		Server:         "127.0.0.1",
++		Port:           tcpAddr.Port,
++		Password:       "secret",
++		SkipCertVerify: true,
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	w := tr.dialer.(*warmDialer)
++	defer w.Close()
++
++	mux2, err := NewSingMux(SingMuxOption{Enabled: true, Protocol: "smux"}, tr)
++	if err != nil {
++		t.Fatal(err)
++	}
++	proxy := NewAutoCloseProxyAdapter(mux2)
++
++	c1, err := tr.dialer.DialContext(context.Background(), "tcp", tr.Addr())
++	if err != nil {
++		t.Fatal(err)
++	}
++	_ = c1.Close()
++
++	deadline := time.Now().Add(2 * time.Second)
++	for {
++		w.mu.Lock()
++		n := len(w.conns)
++		w.mu.Unlock()
++		if n == 2 {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("timed out waiting for warm pool, have %d", n)
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++
++	if err := proxy.Close(); err != nil {
++		t.Fatal(err)
++	}
++	w.mu.Lock()
++	closed := w.closed
++	left := len(w.conns)
++	w.mu.Unlock()
++	if !closed || left != 0 {
++		t.Fatalf("expected warmDialer closed and drained via SingMux.Close(), got closed=%v left=%d", closed, left)
 +	}
 +}
 diff --git a/constant/healthcheck.go b/constant/healthcheck.go
