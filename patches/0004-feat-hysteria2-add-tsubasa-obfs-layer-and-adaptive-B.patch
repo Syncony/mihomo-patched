@@ -1,7 +1,7 @@
-From 2b73b3c9ba0747c4ddf25d43e48b4471f31221de Mon Sep 17 00:00:00 2001
+From 9010192c8ac11c18265f9b9aa4328794f1a5ee1d Mon Sep 17 00:00:00 2001
 From: Syncony <110027245+Syncony@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 11:51:40 +0800
-Subject: [PATCH 4/4] feat(hysteria2): add tsubasa obfs layer and adaptive
+Subject: [PATCH] feat(hysteria2): add tsubasa obfs layer and adaptive
  Brutal/BBR CC
 
 ---
@@ -13,21 +13,21 @@ Subject: [PATCH 4/4] feat(hysteria2): add tsubasa obfs layer and adaptive
  transport/hysteria/tsubasa/batch_linux.go     |   83 +
  transport/hysteria/tsubasa/batch_other.go     |   16 +
  transport/hysteria/tsubasa/conn.go            | 3652 +++++++++++++++++
- transport/hysteria/tsubasa/fec.go             |  951 +++++
+ transport/hysteria/tsubasa/fec.go             |  960 +++++
  transport/hysteria/tsubasa/fec_kernel.go      |   43 +
  .../hysteria/tsubasa/fec_kernel_amd64.go      |   91 +
- transport/hysteria/tsubasa/fec_kernel_amd64.s |  178 +
+ transport/hysteria/tsubasa/fec_kernel_amd64.s |  176 +
  .../hysteria/tsubasa/fec_kernel_arm64.go      |   40 +
  transport/hysteria/tsubasa/fec_kernel_arm64.s |   69 +
  .../hysteria/tsubasa/fec_kernel_other.go      |    5 +
  transport/hysteria/tsubasa/proto.go           | 1239 ++++++
  transport/hysteria/tsubasa/tsubasa_test.go    | 2257 ++++++++++
  transport/tuic/common/congestion.go           |   12 +-
- transport/tuic/congestion_v2/bbr_sender.go    |  712 +++-
+ transport/tuic/congestion_v2/bbr_sender.go    |  716 +++-
  .../tuic/congestion_v2/bbr_sender_test.go     |  457 +++
  transport/tuic/congestion_v2/brutal.go        |  215 +-
  transport/tuic/congestion_v2/path_memory.go   |  178 +
- 22 files changed, 10329 insertions(+), 84 deletions(-)
+ 22 files changed, 10338 insertions(+), 86 deletions(-)
  create mode 100644 transport/hysteria/tsubasa/batch_linux.go
  create mode 100644 transport/hysteria/tsubasa/batch_other.go
  create mode 100644 transport/hysteria/tsubasa/conn.go
@@ -518,7 +518,7 @@ index 0000000..685f1a3
 +func (b *tsBatchWriter) write(items []tsBatchTarget) int { return 0 }
 diff --git a/transport/hysteria/tsubasa/conn.go b/transport/hysteria/tsubasa/conn.go
 new file mode 100644
-index 0000000..29d7cd8
+index 0000000..8faf871
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/conn.go
 @@ -0,0 +1,3652 @@
@@ -1768,8 +1768,8 @@ index 0000000..29d7cd8
 +}
 +
 +func (s *tsSession) encodeAcks() []tsOutPacket {
-+	now := time.Now()
 +	s.recvMu.Lock()
++	now := time.Now()
 +	type pendingAck struct {
 +		path   uint8
 +		high   uint32
@@ -4176,10 +4176,10 @@ index 0000000..29d7cd8
 +}
 diff --git a/transport/hysteria/tsubasa/fec.go b/transport/hysteria/tsubasa/fec.go
 new file mode 100644
-index 0000000..9339ee5
+index 0000000..85cac71
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/fec.go
-@@ -0,0 +1,951 @@
+@@ -0,0 +1,960 @@
 +package tsubasa
 +
 +import (
@@ -4281,20 +4281,29 @@ index 0000000..9339ee5
 +// splitmix64, avoiding the GF(2)-linearity of xorshift so large repair sets
 +// stay linearly independent.
 +func genCoeffsInto(seed uint32, dst []byte) {
++	const lo7 = 0x7f7f7f7f7f7f7f7f
 +	x := uint64(seed) * 0x9e3779b97f4a7c15
 +	k := len(dst)
-+	for i := 0; i < k; i += 8 {
++	i := 0
++	for ; i+8 <= k; i += 8 {
 +		x += 0x9e3779b97f4a7c15
 +		z := x
 +		z = (z ^ z>>30) * 0xbf58476d1ce4e5b9
 +		z = (z ^ z>>27) * 0x94d049bb133111eb
 +		z ^= z >> 31
-+		for j := 0; j < 8 && i+j < k; j++ {
-+			c := byte(z >> (8 * j))
-+			if c == 0 {
-+				c = 1
-+			}
-+			dst[i+j] = c
++		zero := ^((z&lo7 + lo7) | z | lo7)
++		binary.LittleEndian.PutUint64(dst[i:], z|zero>>7)
++	}
++	if i < k {
++		x += 0x9e3779b97f4a7c15
++		z := x
++		z = (z ^ z>>30) * 0xbf58476d1ce4e5b9
++		z = (z ^ z>>27) * 0x94d049bb133111eb
++		z ^= z >> 31
++		zero := ^((z&lo7 + lo7) | z | lo7)
++		w := z | zero>>7
++		for j := 0; i+j < k; j++ {
++			dst[i+j] = byte(w >> (8 * j))
 +		}
 +	}
 +}
@@ -5279,10 +5288,10 @@ index 0000000..cdbc6f6
 +}()
 diff --git a/transport/hysteria/tsubasa/fec_kernel_amd64.s b/transport/hysteria/tsubasa/fec_kernel_amd64.s
 new file mode 100644
-index 0000000..cb3c7d5
+index 0000000..3b7a43a
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/fec_kernel_amd64.s
-@@ -0,0 +1,178 @@
+@@ -0,0 +1,176 @@
 +//go:build amd64 && !purego
 +
 +#include "textflag.h"
@@ -5306,7 +5315,7 @@ index 0000000..cb3c7d5
 +	VBROADCASTI128 (AX), Y0
 +	VBROADCASTI128 16(AX), Y1
 +	MOVQ $0x0f0f0f0f0f0f0f0f, DX
-+	MOVQ DX, X2
++	VMOVQ DX, X2
 +	VPBROADCASTQ X2, Y2
 +
 +addloop:
@@ -5335,7 +5344,7 @@ index 0000000..cb3c7d5
 +	VBROADCASTI128 (AX), Y0
 +	VBROADCASTI128 16(AX), Y1
 +	MOVQ $0x0f0f0f0f0f0f0f0f, DX
-+	MOVQ DX, X2
++	VMOVQ DX, X2
 +	VPBROADCASTQ X2, Y2
 +
 +mulloop:
@@ -5356,11 +5365,10 @@ index 0000000..cb3c7d5
 +
 +// func fecMulAddGFNI(m uint64, dst, src *byte, n int)
 +TEXT ·fecMulAddGFNI(SB), NOSPLIT, $0-32
-+	MOVQ m+0(FP), X0
++	VPBROADCASTQ m+0(FP), Y0
 +	MOVQ dst+8(FP), DI
 +	MOVQ src+16(FP), SI
 +	MOVQ n+24(FP), CX
-+	VPBROADCASTQ X0, Y0
 +
 +gaddloop:
 +	VMOVDQU        (SI), Y1
@@ -5376,11 +5384,10 @@ index 0000000..cb3c7d5
 +
 +// func fecMulGFNI(m uint64, dst, src *byte, n int)
 +TEXT ·fecMulGFNI(SB), NOSPLIT, $0-32
-+	MOVQ m+0(FP), X0
++	VPBROADCASTQ m+0(FP), Y0
 +	MOVQ dst+8(FP), DI
 +	MOVQ src+16(FP), SI
 +	MOVQ n+24(FP), CX
-+	VPBROADCASTQ X0, Y0
 +
 +gmulloop:
 +	VMOVDQU        (SI), Y1
@@ -9125,7 +9132,7 @@ index 4ab5cc7..3e34a89 100644
  	}
  }
 diff --git a/transport/tuic/congestion_v2/bbr_sender.go b/transport/tuic/congestion_v2/bbr_sender.go
-index effa2fd..644db42 100644
+index effa2fd..2dee6df 100644
 --- a/transport/tuic/congestion_v2/bbr_sender.go
 +++ b/transport/tuic/congestion_v2/bbr_sender.go
 @@ -4,6 +4,8 @@ package congestion
@@ -9441,8 +9448,9 @@ index effa2fd..644db42 100644
  		// Low gain mode will be exited immediately when the target BDP is achieved.
  		if b.drainToTarget && b.pacingGain < 1 &&
 -			pacingGain[b.cycleCurrentOffset] == 1 &&
+-			b.bytesInFlight > b.getTargetCongestionWindow(1) {
 +			pacingGain[nextOffset] == 1 &&
- 			b.bytesInFlight > b.getTargetCongestionWindow(1) {
++			b.bytesInFlight > b.getTargetCongestionWindow(b.lossFactor()) {
  			return
  		}
 +		b.cycleCurrentOffset = nextOffset
@@ -9934,6 +9942,15 @@ index effa2fd..644db42 100644
  		return
  	}
  
+@@ -794,7 +1435,7 @@ func (b *bbrSender) maybeExitStartupOrDrain(now monotime.Time) {
+ 		b.pacingGain = b.drainGain
+ 		b.congestionWindowGain = b.highCwndGain
+ 	}
+-	if b.mode == bbrModeDrain && b.bytesInFlight <= b.getTargetCongestionWindow(1) {
++	if b.mode == bbrModeDrain && b.bytesInFlight <= b.getTargetCongestionWindow(b.lossFactor()) {
+ 		b.enterProbeBandwidthMode(now)
+ 	}
+ }
 @@ -805,6 +1446,7 @@ func (b *bbrSender) maybeEnterOrExitProbeRtt(now monotime.Time, isRoundStart, mi
  		b.mode = bbrModeProbeRtt
  		// b.maybeTraceStateChange(logging.CongestionStateProbRtt)
