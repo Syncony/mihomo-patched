@@ -413,10 +413,10 @@ index 08f9cbc..6051c51 100644
  	return
 diff --git a/transport/hysteria/tsubasa/batch_linux.go b/transport/hysteria/tsubasa/batch_linux.go
 new file mode 100644
-index 0000000..9a1d363
+index 0000000..1c7e384
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/batch_linux.go
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,126 @@
 +//go:build linux
 +
 +package tsubasa
@@ -495,7 +495,9 @@ index 0000000..9a1d363
 +			break
 +		}
 +	}
-+	clear(b.msgs)
++	for i := range b.msgs {
++		b.msgs[i] = ipv4.Message{}
++	}
 +	return sent
 +}
 +
@@ -4540,10 +4542,10 @@ index 0000000..2655470
 +}
 diff --git a/transport/hysteria/tsubasa/fec.go b/transport/hysteria/tsubasa/fec.go
 new file mode 100644
-index 0000000..f7fb044
+index 0000000..1003435
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/fec.go
-@@ -0,0 +1,1055 @@
+@@ -0,0 +1,1069 @@
 +package tsubasa
 +
 +import (
@@ -4923,7 +4925,9 @@ index 0000000..f7fb044
 +		binary.BigEndian.PutUint16(tmp[0:fecSymLenHdr], uint16(len(s)))
 +		copy(tmp[fecSymLenHdr:], s)
 +		if tail := fecSymLenHdr + len(s); tail < E {
-+			clear(tmp[tail:E])
++			for i := tail; i < E; i++ {
++				tmp[i] = 0
++			}
 +		}
 +		gfAddMul(c, tmp, coeffs[i])
 +	}
@@ -5074,8 +5078,12 @@ index 0000000..f7fb044
 +}
 +
 +func (gs *fecGenState) reset() {
-+	clear(gs.have[:])
-+	clear(gs.repairs)
++	for i := range gs.have {
++		gs.have[i] = nil
++	}
++	for i := range gs.repairs {
++		gs.repairs[i] = fecRepairRow{}
++	}
 +	*gs = fecGenState{repairs: gs.repairs[:0]}
 +}
 +
@@ -5501,9 +5509,13 @@ index 0000000..f7fb044
 +	if gs.haveCount >= gs.k {
 +		gs.solved = true
 +		d.finalize(gs)
-+		clear(gs.have[:gs.k])
++		for i := 0; i < gs.k; i++ {
++			gs.have[i] = nil
++		}
 +		gs.haveCount = 0
-+		clear(gs.repairs)
++		for i := range gs.repairs {
++			gs.repairs[i] = fecRepairRow{}
++		}
 +		gs.repairs = gs.repairs[:0]
 +		return nil
 +	}
@@ -5530,9 +5542,13 @@ index 0000000..f7fb044
 +	if len(out) > 0 {
 +		d.rebuiltCnt.Add(uint64(len(out)))
 +	}
-+	clear(gs.have[:gs.k])
++	for i := 0; i < gs.k; i++ {
++		gs.have[i] = nil
++	}
 +	gs.haveCount = 0
-+	clear(gs.repairs)
++	for i := range gs.repairs {
++		gs.repairs[i] = fecRepairRow{}
++	}
 +	gs.repairs = gs.repairs[:0]
 +	return out
 +}
@@ -6061,10 +6077,10 @@ index 0000000..c154ade
 +var fecKernels []fecKernel
 diff --git a/transport/hysteria/tsubasa/proto.go b/transport/hysteria/tsubasa/proto.go
 new file mode 100644
-index 0000000..20af44f
+index 0000000..4a2b3b5
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/proto.go
-@@ -0,0 +1,1339 @@
+@@ -0,0 +1,1343 @@
 +package tsubasa
 +
 +import (
@@ -6437,13 +6453,17 @@ index 0000000..20af44f
 +		nWords := len(bits)
 +		winSize := uint32(nWords * 64)
 +		if shift >= winSize {
-+			clear(bits)
++			for i := range bits {
++				bits[i] = 0
++			}
 +		} else {
 +			wordShift := int(shift / 64)
 +			bitShift := shift % 64
 +			if wordShift > 0 {
 +				copy(bits[wordShift:], bits[:nWords-wordShift])
-+				clear(bits[:wordShift])
++				for i := 0; i < wordShift; i++ {
++					bits[i] = 0
++				}
 +			}
 +			if bitShift > 0 {
 +				for i := nWords - 1; i > 0; i-- {
