@@ -1,33 +1,35 @@
-From 9010192c8ac11c18265f9b9aa4328794f1a5ee1d Mon Sep 17 00:00:00 2001
+From ee38b818a35e47862f6bd2d750c2489398090b15 Mon Sep 17 00:00:00 2001
 From: Syncony <110027245+Syncony@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 11:51:40 +0800
 Subject: [PATCH] feat(hysteria2): add tsubasa obfs layer and adaptive
  Brutal/BBR CC
 
 ---
- adapter/outbound/hysteria2.go                 |   98 +-
- listener/config/hysteria2.go                  |    8 +
- listener/inbound/hysteria2.go                 |   16 +
+ adapter/outbound/hysteria2.go                 |  100 +-
+ listener/config/hysteria2.go                  |    9 +
+ listener/inbound/hysteria2.go                 |   18 +
  listener/inbound/hysteria2_test.go            |   28 +
- listener/sing_hysteria2/server.go             |   65 +
- transport/hysteria/tsubasa/batch_linux.go     |   83 +
- transport/hysteria/tsubasa/batch_other.go     |   16 +
- transport/hysteria/tsubasa/conn.go            | 3652 +++++++++++++++++
- transport/hysteria/tsubasa/fec.go             |  960 +++++
- transport/hysteria/tsubasa/fec_kernel.go      |   43 +
- .../hysteria/tsubasa/fec_kernel_amd64.go      |   91 +
- transport/hysteria/tsubasa/fec_kernel_amd64.s |  176 +
- .../hysteria/tsubasa/fec_kernel_arm64.go      |   40 +
- transport/hysteria/tsubasa/fec_kernel_arm64.s |   69 +
+ listener/sing_hysteria2/server.go             |   66 +
+ transport/hysteria/tsubasa/batch_linux.go     |  126 +
+ transport/hysteria/tsubasa/batch_other.go     |   24 +
+ transport/hysteria/tsubasa/conn.go            | 3961 +++++++++++++++++
+ transport/hysteria/tsubasa/fec.go             | 1044 +++++
+ transport/hysteria/tsubasa/fec_kernel.go      |   44 +
+ .../hysteria/tsubasa/fec_kernel_amd64.go      |  112 +
+ transport/hysteria/tsubasa/fec_kernel_amd64.s |  249 ++
+ .../hysteria/tsubasa/fec_kernel_arm64.go      |   42 +
+ transport/hysteria/tsubasa/fec_kernel_arm64.s |  150 +
  .../hysteria/tsubasa/fec_kernel_other.go      |    5 +
- transport/hysteria/tsubasa/proto.go           | 1239 ++++++
- transport/hysteria/tsubasa/tsubasa_test.go    | 2257 ++++++++++
+ .../hysteria/tsubasa/fec_kernel_ssse3_amd64.s |   76 +
+ transport/hysteria/tsubasa/proto.go           | 1343 ++++++
+ transport/hysteria/tsubasa/tsubasa_test.go    | 2569 +++++++++++
  transport/tuic/common/congestion.go           |   12 +-
- transport/tuic/congestion_v2/bbr_sender.go    |  716 +++-
- .../tuic/congestion_v2/bbr_sender_test.go     |  457 +++
+ transport/tuic/congestion_v2/bbr_sender.go    |  830 +++-
+ .../tuic/congestion_v2/bbr_sender_test.go     |  542 +++
  transport/tuic/congestion_v2/brutal.go        |  215 +-
+ transport/tuic/congestion_v2/chance.go        |   75 +
  transport/tuic/congestion_v2/path_memory.go   |  178 +
- 22 files changed, 10338 insertions(+), 86 deletions(-)
+ 24 files changed, 11731 insertions(+), 87 deletions(-)
  create mode 100644 transport/hysteria/tsubasa/batch_linux.go
  create mode 100644 transport/hysteria/tsubasa/batch_other.go
  create mode 100644 transport/hysteria/tsubasa/conn.go
@@ -38,13 +40,15 @@ Subject: [PATCH] feat(hysteria2): add tsubasa obfs layer and adaptive
  create mode 100644 transport/hysteria/tsubasa/fec_kernel_arm64.go
  create mode 100644 transport/hysteria/tsubasa/fec_kernel_arm64.s
  create mode 100644 transport/hysteria/tsubasa/fec_kernel_other.go
+ create mode 100644 transport/hysteria/tsubasa/fec_kernel_ssse3_amd64.s
  create mode 100644 transport/hysteria/tsubasa/proto.go
  create mode 100644 transport/hysteria/tsubasa/tsubasa_test.go
  create mode 100644 transport/tuic/congestion_v2/bbr_sender_test.go
+ create mode 100644 transport/tuic/congestion_v2/chance.go
  create mode 100644 transport/tuic/congestion_v2/path_memory.go
 
 diff --git a/adapter/outbound/hysteria2.go b/adapter/outbound/hysteria2.go
-index 4731611..82bd232 100644
+index 4731611..dce8668 100644
 --- a/adapter/outbound/hysteria2.go
 +++ b/adapter/outbound/hysteria2.go
 @@ -12,9 +12,11 @@ import (
@@ -201,7 +205,7 @@ index 4731611..82bd232 100644
 +	return wrapped, nil
 +}
 diff --git a/listener/config/hysteria2.go b/listener/config/hysteria2.go
-index 16a3ce8..df404d6 100644
+index 16a3ce8..204e479 100644
 --- a/listener/config/hysteria2.go
 +++ b/listener/config/hysteria2.go
 @@ -14,6 +14,15 @@ type Hysteria2Server struct {
@@ -221,7 +225,7 @@ index 16a3ce8..df404d6 100644
  	PrivateKey            string            `yaml:"private-key" json:"private-key"`
  	ClientAuthType        string            `yaml:"client-auth-type" json:"client-auth-type,omitempty"`
 diff --git a/listener/inbound/hysteria2.go b/listener/inbound/hysteria2.go
-index dcf315e..061a5a8 100644
+index dcf315e..5d83c2e 100644
 --- a/listener/inbound/hysteria2.go
 +++ b/listener/inbound/hysteria2.go
 @@ -16,6 +16,15 @@ type Hysteria2Option struct {
@@ -293,7 +297,7 @@ index 6b4f99c..94d8d15 100644
 +	testInboundHysteria2TLS(t, inboundOptions, outboundOptions)
 +}
 diff --git a/listener/sing_hysteria2/server.go b/listener/sing_hysteria2/server.go
-index 08f9cbc..6051c51 100644
+index 08f9cbc..70232d7 100644
 --- a/listener/sing_hysteria2/server.go
 +++ b/listener/sing_hysteria2/server.go
 @@ -22,6 +22,7 @@ import (
@@ -4542,10 +4546,10 @@ index 0000000..2655470
 +}
 diff --git a/transport/hysteria/tsubasa/fec.go b/transport/hysteria/tsubasa/fec.go
 new file mode 100644
-index 0000000..1003435
+index 0000000..6165677
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/fec.go
-@@ -0,0 +1,1069 @@
+@@ -0,0 +1,1044 @@
 +package tsubasa
 +
 +import (
@@ -4617,6 +4621,10 @@ index 0000000..1003435
 +	}
 +	n := 0
 +	if k := fecBestKernel; k != nil && len(dst) >= k.block {
++		if k.tail || k.block == 1 {
++			k.mulAdd(dst, src, c)
++			return
++		}
 +		n = len(dst) &^ (k.block - 1)
 +		k.mulAdd(dst[:n], src[:n], c)
 +	}
@@ -4705,27 +4713,6 @@ index 0000000..1003435
 +	out := make([]byte, k)
 +	genCoeffsInto(seed, out)
 +	return out
-+}
-+
-+var fecTmpPool = sync.Pool{
-+	New: func() any {
-+		b := make([]byte, fecMaxSymE)
-+		return &b
-+	},
-+}
-+
-+func getFecTmp(size int) (*[]byte, []byte) {
-+	if size <= fecMaxSymE {
-+		bp := fecTmpPool.Get().(*[]byte)
-+		return bp, (*bp)[:size]
-+	}
-+	return nil, make([]byte, size)
-+}
-+
-+func putFecTmp(bp *[]byte) {
-+	if bp != nil && cap(*bp) == fecMaxSymE {
-+		fecTmpPool.Put(bp)
-+	}
 +}
 +
 +// fecRebuildMissing returns the sources missing from have (nil where missing),
@@ -4901,42 +4888,46 @@ index 0000000..1003435
 +
 +func (e *fecEncoder) addSource(payload []byte) (gen uint32, idx int) {
 +	gen, idx = e.gen, len(e.cur)
++	if idx < cap(e.cur) {
++		e.cur = e.cur[:idx+1]
++		e.cur[idx] = append(e.cur[idx][:0], payload...)
++		return gen, idx
++	}
 +	cp := make([]byte, len(payload))
 +	copy(cp, payload)
 +	e.cur = append(e.cur, cp)
 +	return gen, idx
 +}
 +
-+func encodeFecRepair(gen uint32, r int, src [][]byte, E int, tmp []byte) (fecRepairMeta, []byte) {
++func encodeFecRepairs(gen uint32, startR, n int, src [][]byte, E int) ([]fecRepairMeta, [][]byte) {
 +	k := len(src)
-+	seed := repairSeed(gen, r)
-+	c := make([]byte, E)
++	metas := make([]fecRepairMeta, n)
++	coded := make([][]byte, n)
++	buf := make([]byte, n*E)
 +	var coeffsBuf [fecMaxGenK]byte
 +	coeffs := coeffsBuf[:k]
-+	genCoeffsInto(seed, coeffs)
-+	var tmpPtr *[]byte
-+	if cap(tmp) < E {
-+		tmpPtr, tmp = getFecTmp(E)
-+		defer putFecTmp(tmpPtr)
-+	} else {
-+		tmp = tmp[:E]
-+	}
-+	for i, s := range src {
-+		binary.BigEndian.PutUint16(tmp[0:fecSymLenHdr], uint16(len(s)))
-+		copy(tmp[fecSymLenHdr:], s)
-+		if tail := fecSymLenHdr + len(s); tail < E {
-+			for i := tail; i < E; i++ {
-+				tmp[i] = 0
++	for i := 0; i < n; i++ {
++		seed := repairSeed(gen, startR+i)
++		genCoeffsInto(seed, coeffs)
++		c := buf[i*E : (i+1)*E : (i+1)*E]
++		for j, s := range src {
++			f := coeffs[j]
++			row := &gfMulTable[f]
++			c[0] ^= row[byte(len(s)>>8)]
++			c[1] ^= row[byte(len(s))]
++			if len(s) > 0 {
++				gfAddMul(c[fecSymLenHdr:fecSymLenHdr+len(s)], s, f)
 +			}
 +		}
-+		gfAddMul(c, tmp, coeffs[i])
++		metas[i] = fecRepairMeta{
++			Gen:  gen,
++			K:    uint8(k),
++			E:    uint16(E),
++			Seed: seed,
++		}
++		coded[i] = c
 +	}
-+	return fecRepairMeta{
-+		Gen:  gen,
-+		K:    uint8(k),
-+		E:    uint16(E),
-+		Seed: seed,
-+	}, c
++	return metas, coded
 +}
 +
 +func (e *fecEncoder) seal(n int) (metas []fecRepairMeta, coded [][]byte) {
@@ -4954,13 +4945,7 @@ index 0000000..1003435
 +		}
 +	}
 +	if n > 0 {
-+		tmpPtr, tmp := getFecTmp(E)
-+		for r := 0; r < n; r++ {
-+			m, c := encodeFecRepair(e.gen, r, e.cur, E, tmp)
-+			metas = append(metas, m)
-+			coded = append(coded, c)
-+		}
-+		putFecTmp(tmpPtr)
++		metas, coded = encodeFecRepairs(e.gen, 0, n, e.cur, E)
 +	}
 +	if e.keepGens > 0 {
 +		now := e.nowFn()
@@ -5021,14 +5006,8 @@ index 0000000..1003435
 +	if n <= 0 {
 +		return nil, nil
 +	}
-+	tmpPtr, tmp := getFecTmp(sg.e)
-+	for i := 0; i < n; i++ {
-+		m, c := encodeFecRepair(sg.gen, sg.nextR, sg.src, sg.e, tmp)
-+		sg.nextR++
-+		metas = append(metas, m)
-+		coded = append(coded, c)
-+	}
-+	putFecTmp(tmpPtr)
++	metas, coded = encodeFecRepairs(sg.gen, sg.nextR, n, sg.src, sg.e)
++	sg.nextR += n
 +	return metas, coded
 +}
 +
@@ -5617,19 +5596,20 @@ index 0000000..1003435
 +}
 diff --git a/transport/hysteria/tsubasa/fec_kernel.go b/transport/hysteria/tsubasa/fec_kernel.go
 new file mode 100644
-index 0000000..fab753c
+index 0000000..83d24aa
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/fec_kernel.go
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,44 @@
 +package tsubasa
 +
 +// fecKernel multiplies a run of bytes by one GF(256) coefficient with SIMD
-+// instructions. There are five kernels: on amd64 GFNI at 512 bits and at 256,
-+// and AVX2; on arm64 NEON, with and without SHA-3 EOR3. Anything older, or
-+// builds with -tags purego, falls back to the branchless 256x256 gfMulTable.
++// instructions. There are six kernels: on amd64 GFNI at 512 bits and at 256,
++// AVX2, and SSSE3; on arm64 NEON, with and without SHA-3 EOR3. Anything older,
++// or builds with -tags purego, falls back to the branchless 256x256 gfMulTable.
 +type fecKernel struct {
 +	name   string
-+	block  int // power of two; 1 accepts any non-empty length
++	block  int  // power of two; 1 accepts any non-empty length
++	tail   bool // mulAdd handles any length >= block including non-multiples
 +	usable bool
 +	why    string
 +	mulAdd func(dst, src []byte, c byte)
@@ -5666,10 +5646,10 @@ index 0000000..fab753c
 +}()
 diff --git a/transport/hysteria/tsubasa/fec_kernel_amd64.go b/transport/hysteria/tsubasa/fec_kernel_amd64.go
 new file mode 100644
-index 0000000..cdbc6f6
+index 0000000..8e4ec82
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/fec_kernel_amd64.go
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,112 @@
 +//go:build amd64 && !purego
 +
 +package tsubasa
@@ -5679,6 +5659,12 @@ index 0000000..cdbc6f6
 +// fecCpuid7 reads leaf 7 of CPUID because x/sys/cpu only reports GFNI together
 +// with AVX-512, while the 256-bit VGF2P8AFFINEQB form only requires AVX2.
 +func fecCpuid7() (ebx, ecx, edx uint32)
++
++//go:noescape
++func fecMulAddSSSE3(tab *[32]byte, dst, src *byte, n int)
++
++//go:noescape
++func fecMulSSSE3(tab *[32]byte, dst, src *byte, n int)
 +
 +//go:noescape
 +func fecMulAddAVX2(tab *[32]byte, dst, src *byte, n int)
@@ -5738,6 +5724,7 @@ index 0000000..cdbc6f6
 +		{
 +			name:   "gfni",
 +			block:  32,
++			tail:   true,
 +			usable: cpu.X86.HasAVX2 && gfni,
 +			why:    "no GFNI with AVX2",
 +			mulAdd: func(dst, src []byte, c byte) {
@@ -5750,6 +5737,7 @@ index 0000000..cdbc6f6
 +		{
 +			name:   "avx2",
 +			block:  32,
++			tail:   true,
 +			usable: cpu.X86.HasAVX2,
 +			why:    "no AVX2",
 +			mulAdd: func(dst, src []byte, c byte) {
@@ -5759,14 +5747,27 @@ index 0000000..cdbc6f6
 +				fecMulAVX2(&fecNibbles[c], &dst[0], &src[0], len(dst))
 +			},
 +		},
++		{
++			name:   "ssse3",
++			block:  16,
++			tail:   true,
++			usable: cpu.X86.HasSSSE3,
++			why:    "no SSSE3",
++			mulAdd: func(dst, src []byte, c byte) {
++				fecMulAddSSSE3(&fecNibbles[c], &dst[0], &src[0], len(dst))
++			},
++			mul: func(dst, src []byte, c byte) {
++				fecMulSSSE3(&fecNibbles[c], &dst[0], &src[0], len(dst))
++			},
++		},
 +	}
 +}()
 diff --git a/transport/hysteria/tsubasa/fec_kernel_amd64.s b/transport/hysteria/tsubasa/fec_kernel_amd64.s
 new file mode 100644
-index 0000000..3b7a43a
+index 0000000..9caaf64
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/fec_kernel_amd64.s
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,249 @@
 +//go:build amd64 && !purego
 +
 +#include "textflag.h"
@@ -5781,6 +5782,26 @@ index 0000000..3b7a43a
 +	MOVL DX, edx+8(FP)
 +	RET
 +
++// Zeros, then ones: the 32 bytes from r on keep the last r of 32.
++DATA last<>+0(SB)/8, $0
++DATA last<>+8(SB)/8, $0
++DATA last<>+16(SB)/8, $0
++DATA last<>+24(SB)/8, $0
++DATA last<>+32(SB)/8, $-1
++DATA last<>+40(SB)/8, $-1
++DATA last<>+48(SB)/8, $-1
++DATA last<>+56(SB)/8, $-1
++GLOBL last<>(SB), RODATA|NOPTR, $64
++
++// x times the coefficient, by way of high.
++#define PRODUCT(x, high) \
++	VPSRLQ  $4, x, high; \
++	VPAND   Y2, x, x; \
++	VPAND   Y2, high, high; \
++	VPSHUFB x, Y0, x; \
++	VPSHUFB high, Y1, high; \
++	VPXOR   x, high, x
++
 +// func fecMulAddAVX2(tab *[32]byte, dst, src *byte, n int)
 +TEXT ·fecMulAddAVX2(SB), NOSPLIT, $0-32
 +	MOVQ tab+0(FP), AX
@@ -5793,20 +5814,45 @@ index 0000000..3b7a43a
 +	VMOVQ DX, X2
 +	VPBROADCASTQ X2, Y2
 +
-+addloop:
++	// Handle bytes past the last whole 32-byte block first, masked.
++	MOVQ CX, BX
++	ANDQ $31, BX
++	JZ   addwhole
++	VMOVDQU -32(SI)(CX*1), Y3
++	PRODUCT(Y3, Y4)
++	LEAQ    last<>(SB), DX
++	VPAND   (DX)(BX*1), Y3, Y3
++	VPXOR   -32(DI)(CX*1), Y3, Y3
++	VMOVDQU Y3, -32(DI)(CX*1)
++	SUBQ    BX, CX
++
++addwhole:
++	TESTQ $32, CX
++	JZ    addloop
 +	VMOVDQU (SI), Y3
-+	VPSRLQ  $4, Y3, Y4
-+	VPAND   Y2, Y3, Y3
-+	VPAND   Y2, Y4, Y4
-+	VPSHUFB Y3, Y0, Y3
-+	VPSHUFB Y4, Y1, Y4
-+	VPXOR   Y3, Y4, Y3
++	PRODUCT(Y3, Y4)
 +	VPXOR   (DI), Y3, Y3
 +	VMOVDQU Y3, (DI)
 +	ADDQ    $32, SI
 +	ADDQ    $32, DI
 +	SUBQ    $32, CX
++	JZ      adddone
++
++addloop:
++	VMOVDQU (SI), Y3
++	VMOVDQU 32(SI), Y5
++	PRODUCT(Y3, Y4)
++	PRODUCT(Y5, Y6)
++	VPXOR   (DI), Y3, Y3
++	VPXOR   32(DI), Y5, Y5
++	VMOVDQU Y3, (DI)
++	VMOVDQU Y5, 32(DI)
++	ADDQ    $64, SI
++	ADDQ    $64, DI
++	SUBQ    $64, CX
 +	JNZ     addloop
++
++adddone:
 +	VZEROUPPER
 +	RET
 +
@@ -5844,8 +5890,20 @@ index 0000000..3b7a43a
 +	MOVQ dst+8(FP), DI
 +	MOVQ src+16(FP), SI
 +	MOVQ n+24(FP), CX
++	MOVQ CX, BX
++	ANDQ $31, BX
++	JZ   gaddwhole
++	VMOVDQU        -32(SI)(CX*1), Y1
++	VGF2P8AFFINEQB $0, Y0, Y1, Y1
++	LEAQ           last<>(SB), DX
++	VPAND          (DX)(BX*1), Y1, Y1
++	VPXOR          -32(DI)(CX*1), Y1, Y1
++	VMOVDQU        Y1, -32(DI)(CX*1)
++	SUBQ           BX, CX
 +
-+gaddloop:
++gaddwhole:
++	TESTQ $32, CX
++	JZ    gaddloop
 +	VMOVDQU        (SI), Y1
 +	VGF2P8AFFINEQB $0, Y0, Y1, Y1
 +	VPXOR          (DI), Y1, Y1
@@ -5853,7 +5911,23 @@ index 0000000..3b7a43a
 +	ADDQ           $32, SI
 +	ADDQ           $32, DI
 +	SUBQ           $32, CX
++	JZ             gadddone
++
++gaddloop:
++	VMOVDQU        (SI), Y1
++	VMOVDQU        32(SI), Y2
++	VGF2P8AFFINEQB $0, Y0, Y1, Y1
++	VGF2P8AFFINEQB $0, Y0, Y2, Y2
++	VPXOR          (DI), Y1, Y1
++	VPXOR          32(DI), Y2, Y2
++	VMOVDQU        Y1, (DI)
++	VMOVDQU        Y2, 32(DI)
++	ADDQ           $64, SI
++	ADDQ           $64, DI
++	SUBQ           $64, CX
 +	JNZ            gaddloop
++
++gadddone:
 +	VZEROUPPER
 +	RET
 +
@@ -5945,10 +6019,10 @@ index 0000000..3b7a43a
 +	RET
 diff --git a/transport/hysteria/tsubasa/fec_kernel_arm64.go b/transport/hysteria/tsubasa/fec_kernel_arm64.go
 new file mode 100644
-index 0000000..b635228
+index 0000000..b716063
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/fec_kernel_arm64.go
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,42 @@
 +//go:build arm64 && !purego
 +
 +package tsubasa
@@ -5968,6 +6042,7 @@ index 0000000..b635228
 +	{
 +		name:   "neon-eor3",
 +		block:  16,
++		tail:   true,
 +		usable: cpu.ARM64.HasSHA3,
 +		why:    "no SHA-3 instructions",
 +		mulAdd: func(dst, src []byte, c byte) {
@@ -5980,6 +6055,7 @@ index 0000000..b635228
 +	{
 +		name:   "neon",
 +		block:  16,
++		tail:   true,
 +		usable: true,
 +		mulAdd: func(dst, src []byte, c byte) {
 +			fecMulAddNEON(&fecNibbles[c], &dst[0], &src[0], len(dst))
@@ -5991,13 +6067,46 @@ index 0000000..b635228
 +}
 diff --git a/transport/hysteria/tsubasa/fec_kernel_arm64.s b/transport/hysteria/tsubasa/fec_kernel_arm64.s
 new file mode 100644
-index 0000000..5c7a5e4
+index 0000000..a40ae71
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/fec_kernel_arm64.s
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,150 @@
 +//go:build arm64 && !purego
 +
 +#include "textflag.h"
++
++// The NEON kernels: a byte's product is the low half's plus the high half's,
++// each found by a table lookup (TBL) in its table of sixteen. n is at least 16,
++// and for mul a multiple of it. The adding ones take two runs of 16 a turn,
++// after one alone where n has an odd number of them.
++
++DATA last<>+0(SB)/8, $0
++DATA last<>+8(SB)/8, $0
++DATA last<>+16(SB)/8, $-1
++DATA last<>+24(SB)/8, $-1
++GLOBL last<>(SB), RODATA|NOPTR, $32
++
++// The R5 = n%16 bytes past the last whole 16, as the last 16 with the others
++// masked out, and R3 = n without them.
++#define LAST \
++	ADD   R2, R3, R6; \
++	ADD   R1, R3, R7; \
++	SUB   $16, R6; \
++	SUB   $16, R7; \
++	VLD1  (R6), [V3.B16]; \
++	VLD1  (R7), [V5.B16]; \
++	MOVD  $last<>(SB), R8; \
++	ADD   R5, R8; \
++	VLD1  (R8), [V6.B16]; \
++	VUSHR $4, V3.B16, V4.B16; \
++	VAND  V2.B16, V3.B16, V3.B16; \
++	VTBL  V3.B16, [V0.B16], V3.B16; \
++	VTBL  V4.B16, [V1.B16], V4.B16; \
++	VEOR  V3.B16, V4.B16, V3.B16; \
++	VAND  V6.B16, V3.B16, V3.B16; \
++	VEOR  V5.B16, V3.B16, V3.B16; \
++	VST1  [V3.B16], (R7); \
++	SUB   R5, R3
 +
 +// func fecMulAddNEON(tab *[32]byte, dst, src *byte, n int)
 +TEXT ·fecMulAddNEON(SB), NOSPLIT, $0-32
@@ -6007,19 +6116,44 @@ index 0000000..5c7a5e4
 +	MOVD  n+24(FP), R3
 +	VLD1  (R0), [V0.B16, V1.B16]
 +	VMOVI $15, V2.B16
++	ANDS  $15, R3, R5
++	BEQ   addwhole
++	LAST
 +
-+addloop:
++addwhole:
++	TBZ   $4, R3, addloop
 +	VLD1.P 16(R2), [V3.B16]
++	VLD1   (R1), [V5.B16]
 +	VUSHR  $4, V3.B16, V4.B16
 +	VAND   V2.B16, V3.B16, V3.B16
 +	VTBL   V3.B16, [V0.B16], V3.B16
 +	VTBL   V4.B16, [V1.B16], V4.B16
 +	VEOR   V3.B16, V4.B16, V3.B16
-+	VLD1   (R1), [V5.B16]
 +	VEOR   V5.B16, V3.B16, V3.B16
 +	VST1.P [V3.B16], 16(R1)
 +	SUBS   $16, R3
++	BEQ    adddone
++
++addloop:
++	VLD1.P 32(R2), [V3.B16, V4.B16]
++	VLD1   (R1), [V5.B16, V6.B16]
++	VUSHR  $4, V3.B16, V7.B16
++	VUSHR  $4, V4.B16, V8.B16
++	VAND   V2.B16, V3.B16, V3.B16
++	VAND   V2.B16, V4.B16, V4.B16
++	VTBL   V3.B16, [V0.B16], V3.B16
++	VTBL   V7.B16, [V1.B16], V7.B16
++	VTBL   V4.B16, [V0.B16], V4.B16
++	VTBL   V8.B16, [V1.B16], V8.B16
++	VEOR   V3.B16, V7.B16, V3.B16
++	VEOR   V4.B16, V8.B16, V4.B16
++	VEOR   V5.B16, V3.B16, V16.B16
++	VEOR   V6.B16, V4.B16, V17.B16
++	VST1.P [V16.B16, V17.B16], 32(R1)
++	SUBS   $32, R3
 +	BNE    addloop
++
++adddone:
 +	RET
 +
 +// func fecMulNEON(tab *[32]byte, dst, src *byte, n int)
@@ -6051,8 +6185,12 @@ index 0000000..5c7a5e4
 +	MOVD  n+24(FP), R3
 +	VLD1  (R0), [V0.B16, V1.B16]
 +	VMOVI $15, V2.B16
++	ANDS  $15, R3, R5
++	BEQ   eor3whole
++	LAST
 +
-+eor3loop:
++eor3whole:
++	TBZ   $4, R3, eor3loop
 +	VLD1.P 16(R2), [V3.B16]
 +	VLD1   (R1), [V5.B16]
 +	VUSHR  $4, V3.B16, V4.B16
@@ -6062,7 +6200,26 @@ index 0000000..5c7a5e4
 +	VEOR3  V3.B16, V4.B16, V5.B16, V3.B16
 +	VST1.P [V3.B16], 16(R1)
 +	SUBS   $16, R3
++	BEQ    eor3done
++
++eor3loop:
++	VLD1.P 32(R2), [V3.B16, V4.B16]
++	VLD1   (R1), [V5.B16, V6.B16]
++	VUSHR  $4, V3.B16, V7.B16
++	VUSHR  $4, V4.B16, V8.B16
++	VAND   V2.B16, V3.B16, V3.B16
++	VAND   V2.B16, V4.B16, V4.B16
++	VTBL   V3.B16, [V0.B16], V3.B16
++	VTBL   V7.B16, [V1.B16], V7.B16
++	VTBL   V4.B16, [V0.B16], V4.B16
++	VTBL   V8.B16, [V1.B16], V8.B16
++	VEOR3  V3.B16, V7.B16, V5.B16, V16.B16
++	VEOR3  V4.B16, V8.B16, V6.B16, V17.B16
++	VST1.P [V16.B16, V17.B16], 32(R1)
++	SUBS   $32, R3
 +	BNE    eor3loop
++
++eor3done:
 +	RET
 diff --git a/transport/hysteria/tsubasa/fec_kernel_other.go b/transport/hysteria/tsubasa/fec_kernel_other.go
 new file mode 100644
@@ -6075,6 +6232,88 @@ index 0000000..c154ade
 +package tsubasa
 +
 +var fecKernels []fecKernel
+diff --git a/transport/hysteria/tsubasa/fec_kernel_ssse3_amd64.s b/transport/hysteria/tsubasa/fec_kernel_ssse3_amd64.s
+new file mode 100644
+index 0000000..058db94
+--- /dev/null
++++ b/transport/hysteria/tsubasa/fec_kernel_ssse3_amd64.s
+@@ -0,0 +1,76 @@
++//go:build amd64 && !purego
++
++#include "textflag.h"
++
++DATA last16<>+0(SB)/8, $0
++DATA last16<>+8(SB)/8, $0
++DATA last16<>+16(SB)/8, $-1
++DATA last16<>+24(SB)/8, $-1
++GLOBL last16<>(SB), RODATA|NOPTR, $32
++
++#define ARGS \
++	MOVQ       tab+0(FP), AX;            \
++	MOVQ       dst+8(FP), DI;            \
++	MOVQ       src+16(FP), SI;           \
++	MOVQ       n+24(FP), CX;             \
++	XORL       R8, R8;                   \
++	MOVOU      (AX), X0;                 \
++	MOVOU      16(AX), X1;               \
++	MOVQ       $0x0f0f0f0f0f0f0f0f, DX;  \
++	MOVQ       DX, X2;                   \
++	PUNPCKLQDQ X2, X2
++
++// X3 becomes its sixteen bytes' products, by the tables of nibbles in X0 and
++// X1. X4 and X5 are lost.
++#define PRODUCT16 \
++	MOVO   X3, X4; \
++	PSRLQ  $4, X4; \
++	PAND   X2, X3; \
++	PAND   X2, X4; \
++	MOVO   X0, X5; \
++	PSHUFB X3, X5; \
++	MOVO   X1, X3; \
++	PSHUFB X4, X3; \
++	PXOR   X5, X3
++
++// func fecMulAddSSSE3(tab *[32]byte, dst, src *byte, n int)
++TEXT ·fecMulAddSSSE3(SB), NOSPLIT, $0-32
++	ARGS
++
++	// What is past the last whole 16 goes first, as in fecMulAddAVX2.
++	MOVQ  CX, BX
++	ANDQ  $15, BX
++	JZ    loop
++	MOVOU -16(SI)(CX*1), X3
++	PRODUCT16
++	LEAQ  last16<>(SB), DX
++	MOVOU (DX)(BX*1), X4
++	PAND  X4, X3
++	MOVOU -16(DI)(CX*1), X4
++	PXOR  X4, X3
++	MOVOU X3, -16(DI)(CX*1)
++	SUBQ  BX, CX
++
++loop:
++	MOVOU (SI)(R8*1), X3
++	PRODUCT16
++	MOVOU (DI)(R8*1), X4
++	PXOR  X4, X3
++	MOVOU X3, (DI)(R8*1)
++	ADDQ  $16, R8
++	CMPQ  R8, CX
++	JB    loop
++	RET
++
++// func fecMulSSSE3(tab *[32]byte, dst, src *byte, n int)
++TEXT ·fecMulSSSE3(SB), NOSPLIT, $0-32
++	ARGS
++
++loop:
++	MOVOU (SI)(R8*1), X3
++	PRODUCT16
++	MOVOU X3, (DI)(R8*1)
++	ADDQ  $16, R8
++	CMPQ  R8, CX
++	JB    loop
++	RET
 diff --git a/transport/hysteria/tsubasa/proto.go b/transport/hysteria/tsubasa/proto.go
 new file mode 100644
 index 0000000..4a2b3b5
@@ -7426,10 +7665,10 @@ index 0000000..4a2b3b5
 +}
 diff --git a/transport/hysteria/tsubasa/tsubasa_test.go b/transport/hysteria/tsubasa/tsubasa_test.go
 new file mode 100644
-index 0000000..3a2ab33
+index 0000000..0bc15f2
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/tsubasa_test.go
-@@ -0,0 +1,2470 @@
+@@ -0,0 +1,2569 @@
 +package tsubasa
 +
 +import (
@@ -9900,6 +10139,105 @@ index 0000000..3a2ab33
 +		t.Fatalf("expected tsFrameJunk to be silently dropped, got %d msgs", len(msgs))
 +	}
 +}
++
++func TestTsubasaFecKernelsAllLengths(t *testing.T) {
++	lengths := []int{1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 95, 96, 97, 127, 128, 129, 1302}
++	coeffs := []byte{0, 1, 2, 7, 173, 255}
++	const guard = 16
++	const sentinel = 0xA5
++	rng := rand.New(rand.NewSource(99))
++
++	for _, k := range fecKernels {
++		if !k.usable {
++			continue
++		}
++		k := k
++		t.Run(k.name, func(t *testing.T) {
++			for _, n := range lengths {
++				if n < k.block || (!k.tail && k.block != 1 && n%k.block != 0) {
++					continue
++				}
++				src := make([]byte, n)
++				rng.Read(src)
++				dstInit := make([]byte, n)
++				rng.Read(dstInit)
++				for _, c := range coeffs {
++					want := make([]byte, n)
++					copy(want, dstInit)
++					row := &gfMulTable[c]
++					for i := 0; i < n; i++ {
++						want[i] ^= row[src[i]]
++					}
++					buf := make([]byte, guard+n+guard)
++					for i := range buf {
++						buf[i] = sentinel
++					}
++					dst := buf[guard : guard+n]
++					copy(dst, dstInit)
++					k.mulAdd(dst, src, c)
++					if !bytes.Equal(dst, want) {
++						t.Fatalf("kernel=%s n=%d c=%d mismatch", k.name, n, c)
++					}
++					for i := 0; i < guard; i++ {
++						if buf[i] != sentinel || buf[guard+n+i] != sentinel {
++							t.Fatalf("kernel=%s n=%d c=%d wrote outside bounds", k.name, n, c)
++						}
++					}
++				}
++			}
++		})
++	}
++}
++
++func TestTsubasaFecZeroCopyMixedLengths(t *testing.T) {
++	enc := newFecEncoder()
++	enc.setRetention(8, 1<<20, 5*time.Second)
++	dec := newFecDecoder(16)
++	rng := rand.New(rand.NewSource(123))
++
++	lens := []int{0, 1, 17, 63, 257, 1302}
++	payloads := make([][]byte, len(lens))
++	for i, l := range lens {
++		p := make([]byte, l)
++		rng.Read(p)
++		payloads[i] = p
++		enc.addSource(p)
++	}
++	metas, coded := enc.seal(2)
++	if len(metas) != 2 || len(coded) != 2 {
++		t.Fatalf("expected 2 repairs, got %d/%d", len(metas), len(coded))
++	}
++	// Request one extra repair via moreRepairs (exercises retention + encodeFecRepairs).
++	moreM, moreC := enc.moreRepairs(metas[0].Gen, 1, time.Now())
++	if len(moreM) != 1 || len(moreC) != 1 {
++		t.Fatalf("expected 1 extra repair, got %d/%d", len(moreM), len(moreC))
++	}
++	// Drop indices 0, 2, 5 and reconstruct using all 3 repairs.
++	got := make(map[int][]byte)
++	for i, p := range payloads {
++		if i == 0 || i == 2 || i == 5 {
++			continue
++		}
++		for _, rec := range dec.addSource(metas[0].Gen, i, i == len(payloads)-1, p) {
++			got[rec.Idx] = rec.Payload
++		}
++	}
++	for _, rec := range dec.addRepair(metas[0], coded[0]) {
++		got[rec.Idx] = rec.Payload
++	}
++	for _, rec := range dec.addRepair(metas[1], coded[1]) {
++		got[rec.Idx] = rec.Payload
++	}
++	for _, rec := range dec.addRepair(moreM[0], moreC[0]) {
++		got[rec.Idx] = rec.Payload
++	}
++	for i, want := range payloads {
++		g, ok := got[i]
++		if !ok || !bytes.Equal(g, want) {
++			t.Fatalf("idx=%d mismatch: ok=%v len=%d wantLen=%d", i, ok, len(g), len(want))
++		}
++	}
++}
 diff --git a/transport/tuic/common/congestion.go b/transport/tuic/common/congestion.go
 index 4ab5cc7..3e34a89 100644
 --- a/transport/tuic/common/congestion.go
@@ -9924,7 +10262,7 @@ index 4ab5cc7..3e34a89 100644
  	}
  }
 diff --git a/transport/tuic/congestion_v2/bbr_sender.go b/transport/tuic/congestion_v2/bbr_sender.go
-index effa2fd..2dee6df 100644
+index effa2fd..63d19ec 100644
 --- a/transport/tuic/congestion_v2/bbr_sender.go
 +++ b/transport/tuic/congestion_v2/bbr_sender.go
 @@ -4,6 +4,8 @@ package congestion
@@ -10000,7 +10338,7 @@ index effa2fd..2dee6df 100644
  type bbrMode int
  
  const (
-@@ -294,6 +351,62 @@ type bbrSender struct {
+@@ -294,6 +351,68 @@ type bbrSender struct {
  	maxDatagramSize congestion.ByteCount
  	// Recorded on packet sent. equivalent |unacked_packets_->bytes_in_flight()|
  	bytesInFlight congestion.ByteCount
@@ -10030,6 +10368,11 @@ index effa2fd..2dee6df 100644
 +	lastRoundBW       float64
 +	prevRoundBW       float64
 +	overrunLossRounds int
++	lastRoundFate     bbrPhaseFate
++	topRoundFate      bbrPhaseFate
++	startTotalFate    bbrPhaseFate
++	startupTopOpen    bool
++	startupDrained    bool
 +
 +	// ProbeBW policer knee tracking.
 +	knee       Bandwidth
@@ -10060,10 +10403,11 @@ index effa2fd..2dee6df 100644
 +	crMaxRTT           time.Duration
 +	crCeiling          Bandwidth
 +	crOutcome          string
++	crSeeded           bool
  }
  
  var _ congestion.CongestionControl = &bbrSender{}
-@@ -426,6 +539,10 @@ func (b *bbrSender) OnPacketSent(
+@@ -426,6 +545,10 @@ func (b *bbrSender) OnPacketSent(
  		b.exitingQuiescence = true
  	}
  
@@ -10074,7 +10418,7 @@ index effa2fd..2dee6df 100644
  	b.sampler.OnPacketSent(sentTime, packetNumber, bytes, bytesInFlight, isRetransmittable)
  }
  
-@@ -451,7 +568,12 @@ func (b *bbrSender) OnPacketLost(number congestion.PacketNumber, lostBytes, prio
+@@ -451,7 +574,12 @@ func (b *bbrSender) OnPacketLost(number congestion.PacketNumber, lostBytes, prio
  
  // OnRetransmissionTimeout implements the SendAlgorithm interface.
  func (b *bbrSender) OnRetransmissionTimeout(packetsRetransmitted bool) {
@@ -10088,7 +10432,7 @@ index effa2fd..2dee6df 100644
  }
  
  // SetMaxDatagramSize implements the SendAlgorithm interface.
-@@ -515,14 +637,22 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
+@@ -515,14 +643,22 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
  
  	b.maybeAppLimited(priorInFlight)
  
@@ -10112,7 +10456,7 @@ index effa2fd..2dee6df 100644
  
  	if len(ackedPackets) != 0 {
  		lastAckedPacket := ackedPackets[len(ackedPackets)-1].PacketNumber
-@@ -542,12 +672,22 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
+@@ -542,12 +678,22 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
  	// change.
  	if totalBytesAckedBefore != b.sampler.TotalBytesAcked() {
  		if !sample.sampleIsAppLimited || sample.sampleMaxBandwidth > b.maxBandwidth.GetBest() {
@@ -10136,7 +10480,7 @@ index effa2fd..2dee6df 100644
  	}
  	bytesLost = b.sampler.TotalBytesLost() - totalBytesLostBefore
  
-@@ -565,10 +705,18 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
+@@ -565,10 +711,18 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
  	}
  
  	// Handle logic specific to STARTUP and DRAIN modes.
@@ -10157,7 +10501,7 @@ index effa2fd..2dee6df 100644
  	b.maybeExitStartupOrDrain(eventTime)
  
  	// Handle logic specific to PROBE_RTT.
-@@ -582,6 +730,7 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
+@@ -582,6 +736,7 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
  	b.calculatePacingRate(bytesLost)
  	b.calculateCongestionWindow(bytesAcked, excessAcked)
  	b.calculateRecoveryWindow(bytesAcked, bytesLost)
@@ -10165,7 +10509,7 @@ index effa2fd..2dee6df 100644
  
  	// Cleanup internal state.
  	// This is where we clean up obsolete (acked or lost) packets from the bandwidth sampler.
-@@ -666,17 +815,30 @@ func (b *bbrSender) getTargetCongestionWindow(gain float64) congestion.ByteCount
+@@ -666,17 +821,30 @@ func (b *bbrSender) getTargetCongestionWindow(gain float64) congestion.ByteCount
  	return Max(congestionWindow, b.minCongestionWindow)
  }
  
@@ -10184,14 +10528,14 @@ index effa2fd..2dee6df 100644
  	minRttExpired := b.minRtt != 0 && now.After(b.minRttTimestamp.Add(minRttExpiry))
 -	if minRttExpired || sampleMinRtt < b.minRtt || b.minRtt == 0 {
 +	if b.minRtt == 0 || sampleMinRtt <= b.minRtt {
-+		b.minRtt = sampleMinRtt
-+		b.minRttTimestamp = now
+ 		b.minRtt = sampleMinRtt
+ 		b.minRttTimestamp = now
 +		minRttExpired = false
 +	} else if minRttExpired && b.lastSampleIsAppLimited && b.mode != bbrModeProbeRtt {
 +		// Only accept an aged-out higher RTT directly when the sender was not
 +		// filling the pipe; otherwise retain the old minRtt and drain in ProbeRTT.
- 		b.minRtt = sampleMinRtt
- 		b.minRttTimestamp = now
++		b.minRtt = sampleMinRtt
++		b.minRttTimestamp = now
 +		minRttExpired = false
 +	}
 +	if b.mode == bbrModeProbeRtt && !b.exitProbeRttAt.IsZero() && (b.probeRttMin == 0 || sampleMinRtt < b.probeRttMin) {
@@ -10199,16 +10543,18 @@ index effa2fd..2dee6df 100644
  	}
  
  	return minRttExpired
-@@ -688,6 +850,8 @@ func (b *bbrSender) enterStartupMode() {
+@@ -688,6 +856,10 @@ func (b *bbrSender) enterStartupMode() {
  	// b.maybeTraceStateChange(logging.CongestionStateStartup)
  	b.pacingGain = b.highGain
  	b.congestionWindowGain = b.highCwndGain
 +	b.roundMinRtt = 0
 +	b.startupInflatedRounds = 0
++	b.startupTopOpen = false
++	b.startupDrained = false
  }
  
  // Enters the PROBE_BW mode.
-@@ -696,13 +860,10 @@ func (b *bbrSender) enterProbeBandwidthMode(now monotime.Time) {
+@@ -696,13 +868,10 @@ func (b *bbrSender) enterProbeBandwidthMode(now monotime.Time) {
  	// b.maybeTraceStateChange(logging.CongestionStateProbeBw)
  	b.congestionWindowGain = b.congestionWindowGainConstant
  
@@ -10226,7 +10572,7 @@ index effa2fd..2dee6df 100644
  
  	b.lastCycleStart = now
  	b.pacingGain = pacingGain[b.cycleCurrentOffset]
-@@ -741,23 +902,503 @@ func (b *bbrSender) updateGainCyclePhase(now monotime.Time, priorInFlight conges
+@@ -741,23 +910,600 @@ func (b *bbrSender) updateGainCyclePhase(now monotime.Time, priorInFlight conges
  	}
  
  	if shouldAdvanceGainCycling {
@@ -10326,8 +10672,6 @@ index effa2fd..2dee6df 100644
 +	}
 +	switch {
 +	case over && (none || b.kneeRaised):
-+		b.knee = deliveredBW
-+		b.maxBandwidth.Reset(b.knee, b.roundTripCount)
 +		if b.kneeRaised {
 +			w := b.kneeWait
 +			if w < 1 {
@@ -10340,10 +10684,7 @@ index effa2fd..2dee6df 100644
 +			b.kneeWait = w
 +		}
 +		b.kneeRaised = false
-+		b.kneeStep = 1.0 / 32.0
-+		b.kneeClean = 0
-+		b.fruitless = 0
-+		resetSum()
++		b.setKnee(deliveredBW)
 +	case over:
 +	case b.knee > 0 && (room || b.kneeRaised):
 +		b.fruitless = 0
@@ -10379,8 +10720,86 @@ index effa2fd..2dee6df 100644
 +	}
 +}
 +
++func (b *bbrSender) setKnee(v Bandwidth) {
++	b.knee = v
++	b.maxBandwidth.Reset(v, b.roundTripCount)
++	b.kneeStep = 1.0 / 32.0
++	b.kneeClean = 0
++	b.fruitless = 0
++	b.sum = [3]bbrPhaseFate{}
++	b.sumCruise = 0
++	b.kneeSince = b.cycles + 1
++}
++
++func (b *bbrSender) pastLine(f bbrPhaseFate) bool {
++	if b.fateRuns == 0 || b.fateCongested || b.maxDatagramSize <= 0 {
++		return f.lost > f.delivered
++	}
++	n := int((f.delivered+f.lost)/float64(b.maxDatagramSize) + 0.5)
++	k := int(f.lost/float64(b.maxDatagramSize) + 0.5)
++	edge := 1.0 / float64(n+2)
++	q := b.lossDown
++	if q < edge {
++		q = edge
++	} else if q > 1.0-edge {
++		q = 1.0 - edge
++	}
++	return bbrTooMany(n, k, q)
++}
++
++func (b *bbrSender) againOnLine(d bbrPhaseFate) {
++	if b.mode != bbrModeDrain || b.maxDatagramSize <= 0 {
++		return
++	}
++	count := func(f bbrPhaseFate) (n, k int) {
++		return int((f.delivered+f.lost)/float64(b.maxDatagramSize) + 0.5), int(f.lost/float64(b.maxDatagramSize) + 0.5)
++	}
++	n, lost := count(d)
++	tn, tk := count(b.topRoundFate)
++	en, ek := count(bbrPhaseFate{
++		delivered: b.startTotalFate.delivered - b.topRoundFate.delivered,
++		lost:      b.startTotalFate.lost - b.topRoundFate.lost,
++	})
++	switch {
++	case bbrMoreThan(tn, tk, n, lost) < bbrLossAlarm || bbrMoreThan(tn, tk, en, ek) < bbrLossAlarm:
++		if v := b.bandwidthEstimate(); v > 0 && bdpFromRttAndBandwidth(b.getMinRtt(), v)*3/4 >= bbrKneePackets*b.maxDatagramSize {
++			b.setKnee(v)
++		}
++	case lost > 0:
++		tot := tn + en + n
++		if tot > 0 {
++			p := float64(tk+ek+lost) / float64(tot)
++			if p > bbrMaxRandomLoss {
++				p = bbrMaxRandomLoss
++			}
++			if p < bbrMinRandomLoss {
++				p = 0
++			}
++			b.lossDown = p
++		}
++		b.isAtFullBandwidth = false
++		b.bandwidthAtLastRound = 0
++		b.roundsWithoutBandwidthGain = 0
++		b.overrunLossRounds = 0
++		b.startupInflatedRounds = 0
++		b.lastRoundFate = bbrPhaseFate{}
++		b.topRoundFate = bbrPhaseFate{}
++		b.startTotalFate = bbrPhaseFate{}
++		b.enterStartupMode()
++	}
++}
++
 +func (b *bbrSender) foldRoundFate(now monotime.Time) {
 +	f := b.roundFate
++	if b.mode == bbrModeStartup {
++		b.topRoundFate = bbrPhaseFate{
++			delivered: b.lastRoundFate.delivered + f.delivered,
++			lost:      b.lastRoundFate.lost + f.lost,
++		}
++		b.lastRoundFate = f
++		b.startTotalFate.delivered += f.delivered
++		b.startTotalFate.lost += f.lost
++	}
 +	b.prevRoundBW = b.lastRoundBW
 +	b.lastRoundBW = 0
 +	if !b.roundStartAt.IsZero() {
@@ -10388,7 +10807,7 @@ index effa2fd..2dee6df 100644
 +			b.lastRoundBW = f.delivered / dur.Seconds()
 +		}
 +	}
-+	if b.maxDatagramSize > 0 && f.delivered+f.lost >= float64(bbrLossRoundPackets*b.maxDatagramSize) && f.lost > f.delivered {
++	if b.maxDatagramSize > 0 && f.delivered+f.lost >= float64(bbrLossRoundPackets*b.maxDatagramSize) && b.pastLine(f) {
 +		b.overrunLossRounds++
 +	} else {
 +		b.overrunLossRounds = 0
@@ -10435,9 +10854,14 @@ index effa2fd..2dee6df 100644
 +		return bbrFateCareful
 +	}
 +	switch {
-+	case b.sampler.IsAppLimited():
-+		return bbrFateDrain
++	case b.mode == bbrModeStartup:
++		return bbrFateUncounted
 +	case b.mode == bbrModeDrain:
++		if b.startupDrained {
++			return bbrFateDrain
++		}
++		return bbrFateUncounted
++	case b.sampler.IsAppLimited() && b.pacingGain <= 1.0:
 +		return bbrFateDrain
 +	case b.mode != bbrModeProbeBw:
 +		return bbrFateUncounted
@@ -10535,9 +10959,11 @@ index effa2fd..2dee6df 100644
 +			return
 +		}
 +		b.maxBandwidth.Update(jumpBW, b.roundTripCount)
++		b.crSeeded = false
 +		if b.crHint.Loss > 0 && b.fateRuns == 0 {
 +			b.lossDown = Min(b.crHint.Loss, bbrMaxRandomLoss)
 +			b.fateRuns = 1
++			b.crSeeded = true
 +		}
 +		factor := b.lossFactor()
 +		b.pacingGain = 1.0
@@ -10560,12 +10986,7 @@ index effa2fd..2dee6df 100644
 +			return
 +		}
 +		if b.crSent <= 0 {
-+			if b.mode == bbrModeStartup {
-+				b.pacingGain = b.highGain
-+				b.congestionWindowGain = b.highCwndGain
-+			}
-+			b.crState = crStateDone
-+			b.crOutcome = "validated"
++			b.retreatCarefulResumeEmpty()
 +			return
 +		}
 +		b.crState = crStateValidating
@@ -10578,12 +10999,7 @@ index effa2fd..2dee6df 100644
 +			return
 +		}
 +		if total <= 0 {
-+			if b.mode == bbrModeStartup {
-+				b.pacingGain = b.highGain
-+				b.congestionWindowGain = b.highCwndGain
-+			}
-+			b.crState = crStateDone
-+			b.crOutcome = "validated"
++			b.retreatCarefulResumeEmpty()
 +			return
 +		}
 +		loss := b.crFate.lost / total
@@ -10593,6 +11009,7 @@ index effa2fd..2dee6df 100644
 +			usual = b.crHint.Seen
 +		}
 +		excessLoss := loss > usual+Max(crExcessLoss, usual/2)
++		b.crSeeded = false
 +		if queue || excessLoss {
 +			dur := Max(now.Sub(b.crJumpedAt), b.minRtt)
 +			retreatBW := BandwidthFromDelta(congestion.ByteCount(crRetreatShare*b.crFate.delivered), dur)
@@ -10651,8 +11068,30 @@ index effa2fd..2dee6df 100644
 +	b.lastMemSave = now
 +}
 +
++func (b *bbrSender) retreatCarefulResumeEmpty() {
++	if b.crSeeded && b.fateRuns == 1 {
++		b.lossDown = 0
++		b.fateRuns = 0
++		b.crSeeded = false
++	}
++	b.maxBandwidth.Reset(0, b.roundTripCount)
++	b.pacingRate = 0
++	b.congestionWindow = b.initialCongestionWindow
++	b.isAtFullBandwidth = false
++	b.roundsWithoutBandwidthGain = 0
++	b.bandwidthAtLastRound = 0
++	b.crCeiling = 0
++	b.enterStartupMode()
++	b.crState = crStateDone
++	b.crOutcome = "not_used"
++}
++
 +func (b *bbrSender) foldFate() {
-+	if d := b.fate[bbrFateDrain]; d.delivered+d.lost >= bbrFateMinBytes {
++	need := float64(bbrFateMinBytes)
++	if b.fateRuns == 0 && b.maxDatagramSize > 0 {
++		need = float64(bbrLossRoundPackets * b.maxDatagramSize)
++	}
++	if d := b.fate[bbrFateDrain]; d.delivered+d.lost >= need {
 +		ld := d.lost / (d.delivered + d.lost)
 +		if b.fateRuns == 0 {
 +			b.lossDown = ld
@@ -10664,6 +11103,10 @@ index effa2fd..2dee6df 100644
 +		}
 +		b.fateRuns++
 +		b.fate[bbrFateDrain] = bbrPhaseFate{}
++		if b.startupTopOpen {
++			b.startupTopOpen = false
++			b.againOnLine(d)
++		}
 +	}
 +	if u := b.fate[bbrFateCruise]; u.delivered+u.lost >= bbrFateMinBytes {
 +		lu := u.lost / (u.delivered + u.lost)
@@ -10734,16 +11177,26 @@ index effa2fd..2dee6df 100644
  		return
  	}
  
-@@ -794,7 +1435,7 @@ func (b *bbrSender) maybeExitStartupOrDrain(now monotime.Time) {
+@@ -793,9 +1539,16 @@ func (b *bbrSender) maybeExitStartupOrDrain(now monotime.Time) {
+ 		// b.maybeTraceStateChange(logging.CongestionStateDrain)
  		b.pacingGain = b.drainGain
  		b.congestionWindowGain = b.highCwndGain
++		b.startupDrained = false
++		b.startupTopOpen = b.fateRuns == 0 && b.topRoundFate.lost > 0 && b.startupInflatedRounds == 0 && b.crCeiling == 0 && b.crState != crStateUnvalidated && b.crState != crStateValidating
  	}
 -	if b.mode == bbrModeDrain && b.bytesInFlight <= b.getTargetCongestionWindow(1) {
+-		b.enterProbeBandwidthMode(now)
 +	if b.mode == bbrModeDrain && b.bytesInFlight <= b.getTargetCongestionWindow(b.lossFactor()) {
- 		b.enterProbeBandwidthMode(now)
++		b.startupDrained = true
++		if b.startupTopOpen {
++			b.pacingGain = pacingGain[1]
++		} else {
++			b.enterProbeBandwidthMode(now)
++		}
  	}
  }
-@@ -805,6 +1446,7 @@ func (b *bbrSender) maybeEnterOrExitProbeRtt(now monotime.Time, isRoundStart, mi
+ 
+@@ -805,6 +1558,7 @@ func (b *bbrSender) maybeEnterOrExitProbeRtt(now monotime.Time, isRoundStart, mi
  		b.mode = bbrModeProbeRtt
  		// b.maybeTraceStateChange(logging.CongestionStateProbRtt)
  		b.pacingGain = 1.0
@@ -10751,7 +11204,7 @@ index effa2fd..2dee6df 100644
  		// Do not decide on the time to exit PROBE_RTT until the |bytes_in_flight|
  		// is at the target small value.
  		b.exitProbeRttAt = 0
-@@ -828,6 +1470,9 @@ func (b *bbrSender) maybeEnterOrExitProbeRtt(now monotime.Time, isRoundStart, mi
+@@ -828,6 +1582,9 @@ func (b *bbrSender) maybeEnterOrExitProbeRtt(now monotime.Time, isRoundStart, mi
  				b.probeRttRoundPassed = true
  			}
  			if now.Sub(b.exitProbeRttAt) >= 0 && b.probeRttRoundPassed {
@@ -10761,7 +11214,7 @@ index effa2fd..2dee6df 100644
  				b.minRttTimestamp = now
  				if !b.isAtFullBandwidth {
  					b.enterStartupMode()
-@@ -848,6 +1493,10 @@ func (b *bbrSender) updateRecoveryState(lastAckedPacket congestion.PacketNumber,
+@@ -848,6 +1605,10 @@ func (b *bbrSender) updateRecoveryState(lastAckedPacket congestion.PacketNumber,
  	if !b.isAtFullBandwidth {
  		return
  	}
@@ -10772,7 +11225,7 @@ index effa2fd..2dee6df 100644
  
  	// Exit recovery when there are no losses for a round.
  	if hasLosses {
-@@ -884,8 +1533,8 @@ func (b *bbrSender) calculatePacingRate(bytesLost congestion.ByteCount) {
+@@ -884,8 +1645,8 @@ func (b *bbrSender) calculatePacingRate(bytesLost congestion.ByteCount) {
  		return
  	}
  
@@ -10783,7 +11236,7 @@ index effa2fd..2dee6df 100644
  		b.pacingRate = targetRate
  		return
  	}
-@@ -924,7 +1573,7 @@ func (b *bbrSender) calculateCongestionWindow(bytesAcked, excessAcked congestion
+@@ -924,7 +1685,7 @@ func (b *bbrSender) calculateCongestionWindow(bytesAcked, excessAcked congestion
  		return
  	}
  
@@ -10792,7 +11245,7 @@ index effa2fd..2dee6df 100644
  	if b.isAtFullBandwidth {
  		// Add the max recently measured ack aggregation to CWND.
  		targetWindow += b.sampler.MaxAckHeight()
-@@ -946,6 +1595,10 @@ func (b *bbrSender) calculateCongestionWindow(bytesAcked, excessAcked congestion
+@@ -946,6 +1707,10 @@ func (b *bbrSender) calculateCongestionWindow(bytesAcked, excessAcked congestion
  		b.congestionWindow += bytesAcked
  	}
  
@@ -10803,7 +11256,7 @@ index effa2fd..2dee6df 100644
  	// Enforce the limits on the congestion window.
  	b.congestionWindow = Max(b.congestionWindow, b.minCongestionWindow)
  	b.congestionWindow = Min(b.congestionWindow, b.maxCongestionWindow)
-@@ -990,14 +1643,19 @@ func (b *bbrSender) shouldExitStartupDueToLoss(lastPacketSendState *sendTimeStat
+@@ -990,14 +1755,19 @@ func (b *bbrSender) shouldExitStartupDueToLoss(lastPacketSendState *sendTimeStat
  	}
  
  	inflightAtSend := lastPacketSendState.bytesInFlight
@@ -10831,10 +11284,10 @@ index effa2fd..2dee6df 100644
  func bdpFromRttAndBandwidth(rtt time.Duration, bandwidth Bandwidth) congestion.ByteCount {
 diff --git a/transport/tuic/congestion_v2/bbr_sender_test.go b/transport/tuic/congestion_v2/bbr_sender_test.go
 new file mode 100644
-index 0000000..e3eb2af
+index 0000000..a9d125f
 --- /dev/null
 +++ b/transport/tuic/congestion_v2/bbr_sender_test.go
-@@ -0,0 +1,457 @@
+@@ -0,0 +1,542 @@
 +package congestion
 +
 +import (
@@ -11292,6 +11745,91 @@ index 0000000..e3eb2af
 +	require.Equal(t, 1, lvl2)
 +	require.Equal(t, 8_000_000*BytesPerSecond, r2.Bandwidth)
 +}
++
++func TestBbrCarefulResumeEmptyRetreat(t *testing.T) {
++	pm := NewPathMemory()
++	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 10), Port: 443}
++	pm.Remember(peer, PathResume{
++		Bandwidth: 10_000_000 * BytesPerSecond,
++		MinRTT:    50 * time.Millisecond,
++		Loss:      0.15,
++		Seen:      0.15,
++	}, time.Now())
++
++	b := NewBbrSender(1200, initialCongestionWindowPackets, ProfileStandard)
++	b.SetRTTStatsProvider(&fakeBbrRTTStats{min: 50 * time.Millisecond})
++	b.AttachPathMemory(pm, peer)
++
++	t0 := monotime.Now()
++	var pn congestion.PacketNumber = 1
++	var inFlight congestion.ByteCount
++	for i := 0; i < 32; i++ {
++		b.OnPacketSent(t0, inFlight, pn, 1200, true)
++		inFlight += 1200
++		pn++
++	}
++	t1 := t0.Add(50 * time.Millisecond)
++	b.OnCongestionEventEx(inFlight, t1, []congestion.AckedPacketInfo{{PacketNumber: 1, BytesAcked: 1200}}, nil)
++	inFlight -= 1200
++	require.Equal(t, uint8(crStateUnvalidated), b.crState)
++	require.True(t, b.crSeeded)
++	require.Equal(t, 1, b.fateRuns)
++
++	// Advance past crUntil with zero packets sent during unvalidated round trip.
++	b.OnCongestionEventEx(inFlight, t1.Add(60*time.Millisecond), []congestion.AckedPacketInfo{{PacketNumber: 2, BytesAcked: 1200}}, nil)
++	require.Equal(t, uint8(crStateDone), b.crState)
++	require.Equal(t, "not_used", b.crOutcome)
++	require.False(t, b.crSeeded)
++	require.Equal(t, 0, b.fateRuns)
++	require.Equal(t, float64(0), b.lossDown)
++	require.Equal(t, bbrMode(bbrModeStartup), b.mode)
++}
++
++func TestBbrStartupAppLimitedIsUncounted(t *testing.T) {
++	b := NewBbrSender(1200, initialCongestionWindowPackets, ProfileStandard)
++	b.SetRTTStatsProvider(&fakeBbrRTTStats{min: 50 * time.Millisecond})
++	b.sampler.OnAppLimited()
++	require.Equal(t, bbrMode(bbrModeStartup), b.mode)
++	require.Equal(t, uint8(bbrFateUncounted), b.currentFatePhase())
++}
++
++func TestBbrAgainOnLineKneeAndRandomLoss(t *testing.T) {
++	// Case 1: Policer (startup top loss 50%, drain loss 0%) locks knee.
++	b := NewBbrSender(1200, initialCongestionWindowPackets, ProfileStandard)
++	b.SetRTTStatsProvider(&fakeBbrRTTStats{min: 50 * time.Millisecond})
++	b.mode = bbrModeDrain
++	b.minRtt = 50 * time.Millisecond
++	b.maxBandwidth.Reset(20_000_000*BytesPerSecond, 1)
++	b.topRoundFate = bbrPhaseFate{delivered: 50 * 1200, lost: 50 * 1200}
++	b.startTotalFate = b.topRoundFate
++	b.againOnLine(bbrPhaseFate{delivered: 40 * 1200, lost: 0})
++	require.Equal(t, 20_000_000*BytesPerSecond, b.knee)
++
++	// Case 2: Random loss (startup top ~40%, drain ~40%) restarts Startup with lossDown capped <= 0.50.
++	b2 := NewBbrSender(1200, initialCongestionWindowPackets, ProfileStandard)
++	b2.SetRTTStatsProvider(&fakeBbrRTTStats{min: 50 * time.Millisecond})
++	b2.mode = bbrModeDrain
++	b2.minRtt = 50 * time.Millisecond
++	b2.isAtFullBandwidth = true
++	b2.topRoundFate = bbrPhaseFate{delivered: 30 * 1200, lost: 20 * 1200}
++	b2.startTotalFate = b2.topRoundFate
++	b2.againOnLine(bbrPhaseFate{delivered: 24 * 1200, lost: 16 * 1200})
++	require.Equal(t, Bandwidth(0), b2.knee)
++	require.Equal(t, bbrMode(bbrModeStartup), b2.mode)
++	require.False(t, b2.isAtFullBandwidth)
++	require.InDelta(t, 0.40, b2.lossDown, 0.01)
++
++	// Case 3: Random loss above 50% is still capped at bbrMaxRandomLoss (0.50).
++	b3 := NewBbrSender(1200, initialCongestionWindowPackets, ProfileStandard)
++	b3.SetRTTStatsProvider(&fakeBbrRTTStats{min: 50 * time.Millisecond})
++	b3.mode = bbrModeDrain
++	b3.minRtt = 50 * time.Millisecond
++	b3.isAtFullBandwidth = true
++	b3.topRoundFate = bbrPhaseFate{delivered: 15 * 1200, lost: 35 * 1200}
++	b3.startTotalFate = b3.topRoundFate
++	b3.againOnLine(bbrPhaseFate{delivered: 12 * 1200, lost: 28 * 1200})
++	require.Equal(t, bbrMaxRandomLoss, b3.lossDown)
++}
 diff --git a/transport/tuic/congestion_v2/brutal.go b/transport/tuic/congestion_v2/brutal.go
 index 68944e7..3e80596 100644
 --- a/transport/tuic/congestion_v2/brutal.go
@@ -11583,6 +12121,87 @@ index 68944e7..3e80596 100644
  	if rate < brutalMinAckRate {
  		b.ackRate = brutalMinAckRate
  		return
+diff --git a/transport/tuic/congestion_v2/chance.go b/transport/tuic/congestion_v2/chance.go
+new file mode 100644
+index 0000000..7eda3f8
+--- /dev/null
++++ b/transport/tuic/congestion_v2/chance.go
+@@ -0,0 +1,75 @@
++package congestion
++
++import "math"
++
++// bbrLossAlarm is how unlikely a count of lost packets has to be, under the
++// share a path has shown, for the path to be taken to lose otherwise.
++const bbrLossAlarm = 5e-4
++
++var bbrLogFactorials = func() (t [1200]float64) {
++	for i := range t {
++		t[i], _ = math.Lgamma(float64(i) + 1)
++	}
++	return
++}()
++
++func bbrLogFactorial(x int) float64 {
++	if x < len(bbrLogFactorials) {
++		return bbrLogFactorials[x]
++	}
++	v, _ := math.Lgamma(float64(x) + 1)
++	return v
++}
++
++// bbrTooMany reports whether k or more of n packets lost, each with probability
++// q, is less likely than bbrLossAlarm.
++func bbrTooMany(n, k int, q float64) bool {
++	if n <= 0 || k <= 0 || q <= 0 || q >= 1 {
++		return false
++	}
++	if k > n {
++		k = n
++	}
++	d := float64(k) - float64(n)*q
++	return d > 0 && d*d > 4*float64(n)*q*(1-q) && bbrBinomTail(n, k, q) < bbrLossAlarm
++}
++
++func bbrBinomTail(n, k int, q float64) float64 {
++	t := math.Exp(bbrLogFactorial(n) - bbrLogFactorial(k) - bbrLogFactorial(n-k) + float64(k)*math.Log(q) + float64(n-k)*math.Log1p(-q))
++	sum, odds := t, q/(1-q)
++	for i := k; i < n && sum < bbrLossAlarm && t > sum*1e-17; i++ {
++		t *= float64(n-i) / float64(i+1) * odds
++		sum += t
++	}
++	return sum
++}
++
++// bbrMoreThan is the one-sided Fisher's exact test p-value for whether the
++// first sample (k1 of n1) has a higher rate than the second (k2 of n2).
++func bbrMoreThan(n1, k1, n2, k2 int) float64 {
++	if n1 <= 0 || n2 <= 0 || k1 <= 0 {
++		return 1
++	}
++	n, k := n1+n2, k1+k2
++	lc := func(a, b int) float64 { return bbrLogFactorial(a) - bbrLogFactorial(b) - bbrLogFactorial(a-b) }
++	all := lc(n, n1)
++	hi := k
++	if n1 < hi {
++		hi = n1
++	}
++	sum := 0.0
++	for x := k1; x <= hi; x++ {
++		if k-x > n2 {
++			continue
++		}
++		t := math.Exp(lc(k, x) + lc(n-k, n1-x) - all)
++		sum += t
++		if t < sum*1e-12 {
++			break
++		}
++	}
++	if sum > 1 {
++		return 1
++	}
++	return sum
++}
 diff --git a/transport/tuic/congestion_v2/path_memory.go b/transport/tuic/congestion_v2/path_memory.go
 new file mode 100644
 index 0000000..c8c4b11
