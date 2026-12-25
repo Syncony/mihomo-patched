@@ -9,16 +9,16 @@ Subject: [PATCH] feat(hysteria2): add tsubasa obfs layer and adaptive
  listener/config/hysteria2.go                       |   10 ++++++++++
  listener/inbound/hysteria2.go                      |   20 ++++++++++++++++++++
  listener/inbound/hysteria2_test.go                 |   28 ++++++++++++++++++++
- listener/sing_hysteria2/server.go                  |   87 ++++++++++++++++++++
+ listener/sing_hysteria2/server.go                  |   80 ++++++++++++++++++++
  transport/hysteria/tsubasa/batch_linux.go          |  126 ++++++++++++++++++++
  transport/hysteria/tsubasa/batch_other.go          |   24 ++++++++++++++++++++
- transport/hysteria/tsubasa/conn.go                 | 3992 ++++++++++++++++++++
- transport/hysteria/tsubasa/faketcp.go              |  900 ++++++++++++++++++++
+ transport/hysteria/tsubasa/conn.go                 | 4024 ++++++++++++++++++++
+ transport/hysteria/tsubasa/faketcp.go              |  929 ++++++++++++++++++++
  transport/hysteria/tsubasa/faketcp_fw.go           |  206 ++++++++++++++++++++
- transport/hysteria/tsubasa/faketcp_linux.go        | 1220 ++++++++++++++++++++
- transport/hysteria/tsubasa/faketcp_other.go        |   30 ++++++++++++++++++++
- transport/hysteria/tsubasa/faketcp_test.go         |  738 ++++++++++++++++++++
- transport/hysteria/tsubasa/faketcp_windows.go      |  625 ++++++++++++++++++++
+ transport/hysteria/tsubasa/faketcp_linux.go        | 1214 ++++++++++++++++++++
+ transport/hysteria/tsubasa/faketcp_other.go        |   26 ++++++++++++++++++++
+ transport/hysteria/tsubasa/faketcp_test.go         |  844 ++++++++++++++++++++
+ transport/hysteria/tsubasa/faketcp_windows.go      |  620 ++++++++++++++++++++
  transport/hysteria/tsubasa/fec.go                  | 1044 ++++++++++++++++++++
  transport/hysteria/tsubasa/fec_kernel.go           |   44 ++++++++++++++++++++
  transport/hysteria/tsubasa/fec_kernel_amd64.go     |  112 ++++++++++++++++++++
@@ -35,7 +35,7 @@ Subject: [PATCH] feat(hysteria2): add tsubasa obfs layer and adaptive
  transport/tuic/congestion_v2/brutal.go             |  215 +++++++++++++++-----
  transport/tuic/congestion_v2/chance.go             |   75 ++++++++++++++++++++
  transport/tuic/congestion_v2/path_memory.go        |  178 ++++++++++++++++++++
- 30 files changed, 15552 insertions(+), 87 deletions(-)
+ 30 files changed, 15697 insertions(+), 87 deletions(-)
  create mode 100644 transport/hysteria/tsubasa/batch_linux.go
  create mode 100644 transport/hysteria/tsubasa/batch_other.go
  create mode 100644 transport/hysteria/tsubasa/conn.go
@@ -432,30 +432,13 @@ index 08f9cbc..70232d7 100644
  		SetBBRCongestion: func(quicConn *quic.Conn) {
  			common.SetCongestionController(quicConn, "bbr", config.CWND, config.BBRProfile)
  		},
-@@ -246,6 +281,54 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
+@@ -246,6 +281,47 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
  	}
  	service.UpdateUsers(userNameList, userPasswordList)
  
 +	if useTsubasaObfs && realmOptions == nil {
 +		addrs := strings.Split(config.Listen, ",")
-+		if tsubasaOpts.FakeTCP {
-+			ftcpConn, err := tsubasa.ListenFakeTCPServerMulti(addrs, tsubasaOpts.Ports)
-+			if err != nil {
-+				return nil, err
-+			}
-+			wrapped, err := tsubasa.WrapServerPacketConnTsubasa(ftcpConn, tsubasaOpts)
-+			if err != nil {
-+				_ = ftcpConn.Close()
-+				return nil, err
-+			}
-+			sl.udpListeners = append(sl.udpListeners, wrapped)
-+			sl.services = append(sl.services, service)
-+			go func() {
-+				_ = service.Start(wrapped)
-+			}()
-+			return sl, nil
-+		}
-+		conns := make([]net.PacketConn, 0, len(addrs))
++		conns := make([]net.PacketConn, 0, len(addrs)+1)
 +		for _, addr := range addrs {
 +			ul, err := lc.ListenPacket(context.Background(), "udp", addr)
 +			if err != nil {
@@ -468,6 +451,16 @@ index 08f9cbc..70232d7 100644
 +				log.Warnln("Failed to Reuse UDP Address: %s", err)
 +			}
 +			conns = append(conns, ul)
++		}
++		if tsubasaOpts.FakeTCP {
++			ftcpConn, err := tsubasa.ListenFakeTCPServerMulti(addrs, tsubasaOpts.Ports)
++			if err != nil {
++				for _, opened := range conns {
++					_ = opened.Close()
++				}
++				return nil, err
++			}
++			conns = append(conns, ftcpConn)
 +		}
 +		wrapped, err := tsubasa.WrapServerMultiPacketConnTsubasa(conns, tsubasaOpts)
 +		if err != nil {
@@ -487,7 +480,7 @@ index 08f9cbc..70232d7 100644
  	for _, addr := range strings.Split(config.Listen, ",") {
  		addr := addr
  		_service := *service
-@@ -295,6 +378,10 @@ func (l *Listener) Config() string {
+@@ -295,6 +371,10 @@ func (l *Listener) Config() string {
  
  func (l *Listener) AddrList() (addrList []net.Addr) {
  	for _, lis := range l.udpListeners {
@@ -662,10 +655,10 @@ index 0000000..b355f97
 +func (r *tsBatchReader) item(i int) ([]byte, net.Addr) { return nil, nil }
 diff --git a/transport/hysteria/tsubasa/conn.go b/transport/hysteria/tsubasa/conn.go
 new file mode 100644
-index 0000000..2df2676
+index 0000000..5cadcc1
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/conn.go
-@@ -0,0 +1,3992 @@
+@@ -0,0 +1,4024 @@
 +package tsubasa
 +
 +import (
@@ -809,15 +802,15 @@ index 0000000..2df2676
 +}
 +
 +type TsubasaOptions struct {
-+	Password  string
-+	FEC       *bool
-+	FECGen    int
-+	FECMin    int
-+	FECTarget float64
-+	Window    string // "auto" (default), "none", or "LO-HI" (IP total bytes)
-+	MTU       int
-+	Ports     string  // optional server port list/range e.g. "20000-20063" or "443,20000-20007"
-+	MaxRate   string  // optional server global egress cap e.g. "100M" (bits/sec)
++	Password         string
++	FEC              *bool
++	FECGen           int
++	FECMin           int
++	FECTarget        float64
++	Window           string // "auto" (default), "none", or "LO-HI" (IP total bytes)
++	MTU              int
++	Ports            string  // optional server port list/range e.g. "20000-20063" or "443,20000-20007"
++	MaxRate          string  // optional server global egress cap e.g. "100M" (bits/sec)
 +	PadFrac          float64 // optional padding/decoy traffic budget fraction (0..0.5, 0 disables)
 +	FakeTCP          bool    // optional FakeTCP transport (Linux/Android raw socket, opt-in)
 +	FakeTCPPorts     string  // optional client local port range e.g. "40000-40063"
@@ -4133,20 +4126,22 @@ index 0000000..2df2676
 +}
 +
 +type tsServerPacketConn struct {
-+	conn      net.PacketConn
-+	conns     []net.PacketConn
-+	batch     *tsBatchWriter
-+	batches   []*tsBatchWriter
-+	ports     []uint16
-+	rateLine  *tsRateLine
-+	crypto    *tsCrypto
-+	fecOn     bool
-+	fecGen    int
-+	fecMin    int
-+	fecTarget float64
-+	win       tsWindow
-+	maxWire   int
-+	padFrac   float64
++	conn        net.PacketConn
++	conns       []net.PacketConn
++	isFakeTCP   []bool
++	batch       *tsBatchWriter
++	batches     []*tsBatchWriter
++	ports       []uint16
++	rateLine    *tsRateLine
++	crypto      *tsCrypto
++	fecOn       bool
++	fecGen      int
++	fecMin      int
++	fecTarget   float64
++	win         tsWindow
++	maxWire     int
++	ftcpMaxWire int
++	padFrac     float64
 +
 +	viaMu sync.RWMutex
 +	via   map[netip.AddrPort]tsPortVia
@@ -4162,6 +4157,9 @@ index 0000000..2df2676
 +}
 +
 +func WrapServerPacketConnTsubasa(conn net.PacketConn, opts TsubasaOptions) (net.PacketConn, error) {
++	if dc, ok := conn.(*tsDualInputConn); ok {
++		return WrapServerMultiPacketConnTsubasa([]net.PacketConn{dc.PacketConn, dc.extra}, opts)
++	}
 +	return WrapServerMultiPacketConnTsubasa([]net.PacketConn{conn}, opts)
 +}
 +
@@ -4176,18 +4174,39 @@ index 0000000..2df2676
 +	if err != nil {
 +		return nil, err
 +	}
-+	fecOn, fecGen, fecMin, fecTarget, win, _, maxWire, err := opts.normalize()
++	udpOpts := opts
++	udpOpts.FakeTCP = false
++	fecOn, fecGen, fecMin, fecTarget, win, _, udpMaxWire, err := udpOpts.normalize()
 +	if err != nil {
 +		return nil, err
++	}
++	ftcpMaxWire := udpMaxWire - tsFakeTCPWireOverhead
++	if ftcpMaxWire < 512 {
++		ftcpMaxWire = 512
++	}
++	isFakeTCP := make([]bool, len(conns))
++	for i, c := range conns {
++		isFakeTCP[i] = IsFakeTCPPacketConn(c)
++	}
++	if opts.FakeTCP && len(conns) == 1 {
++		isFakeTCP[0] = true
 +	}
 +	ports, err := tsParsePorts(opts.Ports)
 +	if err != nil {
 +		return nil, err
 +	}
 +	if len(ports) == 0 && len(conns) > 1 {
++		seen := make(map[uint16]bool, len(conns))
 +		for _, c := range conns {
++			if IsFakeTCPPacketConn(c) {
++				continue
++			}
 +			if ua, ok := c.LocalAddr().(*net.UDPAddr); ok && ua != nil && ua.Port > 0 {
-+				ports = append(ports, uint16(ua.Port))
++				p := uint16(ua.Port)
++				if !seen[p] {
++					seen[p] = true
++					ports = append(ports, p)
++				}
 +			}
 +		}
 +	}
@@ -4210,26 +4229,28 @@ index 0000000..2df2676
 +		batches[i] = newTsBatchWriter(conn)
 +	}
 +	s := &tsServerPacketConn{
-+		conn:      conns[0],
-+		conns:     conns,
-+		batch:     batches[0],
-+		batches:   batches,
-+		ports:     ports,
-+		rateLine:  newTsRateLine(maxRateBps),
-+		crypto:    cr,
-+		fecOn:     fecOn,
-+		fecGen:    fecGen,
-+		fecMin:    fecMin,
-+		fecTarget: fecTarget,
-+		win:       win,
-+		maxWire:   maxWire,
-+		padFrac:   padFrac,
-+		via:       make(map[netip.AddrPort]tsPortVia),
-+		sessions:  make(map[uint32]*tsSession),
-+		byCanon:   make(map[string]*tsSession),
-+		recvCh:    make(chan tsDeliveredPkt, 4096),
-+		readDL:    newTsDeadlineState(),
-+		closeCh:   make(chan struct{}),
++		conn:        conns[0],
++		conns:       conns,
++		isFakeTCP:   isFakeTCP,
++		batch:       batches[0],
++		batches:     batches,
++		ports:       ports,
++		rateLine:    newTsRateLine(maxRateBps),
++		crypto:      cr,
++		fecOn:       fecOn,
++		fecGen:      fecGen,
++		fecMin:      fecMin,
++		fecTarget:   fecTarget,
++		win:         win,
++		maxWire:     udpMaxWire,
++		ftcpMaxWire: ftcpMaxWire,
++		padFrac:     padFrac,
++		via:         make(map[netip.AddrPort]tsPortVia),
++		sessions:    make(map[uint32]*tsSession),
++		byCanon:     make(map[string]*tsSession),
++		recvCh:      make(chan tsDeliveredPkt, 4096),
++		readDL:      newTsDeadlineState(),
++		closeCh:     make(chan struct{}),
 +	}
 +	for i, conn := range conns {
 +		go s.readLoop(i, conn)
@@ -4379,7 +4400,11 @@ index 0000000..2df2676
 +					s.mu.Unlock()
 +					return true
 +				}
-+				sess = newTsSession(sid, false, s.crypto, s.fecOn, s.fecGen, s.fecMin, s.fecTarget, s.win, s.maxWire)
++				sessMaxWire := s.maxWire
++				if sockIdx < len(s.isFakeTCP) && s.isFakeTCP[sockIdx] {
++					sessMaxWire = s.ftcpMaxWire
++				}
++				sess = newTsSession(sid, false, s.crypto, s.fecOn, s.fecGen, s.fecMin, s.fecTarget, s.win, sessMaxWire)
 +				sess.setPadFrac(s.padFrac)
 +				if len(s.ports) > 0 {
 +					sess.serverPorts.Store(s.ports)
@@ -4660,10 +4685,10 @@ index 0000000..2df2676
 +}
 diff --git a/transport/hysteria/tsubasa/faketcp.go b/transport/hysteria/tsubasa/faketcp.go
 new file mode 100644
-index 0000000..60e616a
+index 0000000..92f2d2b
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/faketcp.go
-@@ -0,0 +1,900 @@
+@@ -0,0 +1,929 @@
 +package tsubasa
 +
 +import (
@@ -4714,6 +4739,35 @@ index 0000000..60e616a
 +	errFakeTCPNotTCP      = errors.New("tsubasa faketcp: not an IPv4/TCP packet")
 +	errFakeTCPChecksum    = errors.New("tsubasa faketcp: bad TCP checksum")
 +)
++
++type tsFakeTCPMarker interface {
++	isFakeTCPConn() bool
++}
++
++// IsFakeTCPPacketConn reports whether conn is a FakeTCP listener or a dual
++// UDP+FakeTCP wrapper carrying a FakeTCP listener.
++func IsFakeTCPPacketConn(conn net.PacketConn) bool {
++	m, ok := conn.(tsFakeTCPMarker)
++	return ok && m.isFakeTCPConn()
++}
++
++type tsDualInputConn struct {
++	net.PacketConn
++	extra net.PacketConn
++}
++
++func (d *tsDualInputConn) isFakeTCPConn() bool {
++	return IsFakeTCPPacketConn(d.extra)
++}
++
++// CombineServerConns pairs a primary UDP PacketConn with an extra FakeTCP
++// listener so WrapServerPacketConnTsubasa serves both simultaneously.
++func CombineServerConns(primary, extra net.PacketConn) net.PacketConn {
++	if extra == nil {
++		return primary
++	}
++	return &tsDualInputConn{PacketConn: primary, extra: extra}
++}
 +
 +func tsMinInt(a, b int) int {
 +	if a < b {
@@ -5778,10 +5832,10 @@ index 0000000..7a8ff43
 +}
 diff --git a/transport/hysteria/tsubasa/faketcp_linux.go b/transport/hysteria/tsubasa/faketcp_linux.go
 new file mode 100644
-index 0000000..0e97bf5
+index 0000000..5a7f4bb
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/faketcp_linux.go
-@@ -0,0 +1,1220 @@
+@@ -0,0 +1,1214 @@
 +//go:build linux && !386 && !s390x
 +
 +package tsubasa
@@ -6835,14 +6889,8 @@ index 0000000..0e97bf5
 +	return errors.Is(err, syscall.EAFNOSUPPORT) || errors.Is(err, syscall.EPROTONOSUPPORT)
 +}
 +
-+func IsFakeTCPPacketConn(conn net.PacketConn) bool {
-+	switch conn.(type) {
-+	case *tsFakeTCPListener, *tsFakeTCPDualListener:
-+		return true
-+	default:
-+		return false
-+	}
-+}
++func (*tsFakeTCPListener) isFakeTCPConn() bool     { return true }
++func (*tsFakeTCPDualListener) isFakeTCPConn() bool { return true }
 +
 +// ListenFakeTCPServer opens a FakeTCP server listener on listenAddr and any
 +// additional ports in portsStr. Wildcard addresses open dual-stack IPv4+IPv6
@@ -7004,10 +7052,10 @@ index 0000000..0e97bf5
 +}
 diff --git a/transport/hysteria/tsubasa/faketcp_other.go b/transport/hysteria/tsubasa/faketcp_other.go
 new file mode 100644
-index 0000000..f763d42
+index 0000000..9cf05c9
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/faketcp_other.go
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,26 @@
 +//go:build (!linux && !windows) || (linux && (386 || s390x))
 +
 +package tsubasa
@@ -7034,16 +7082,12 @@ index 0000000..f763d42
 +func ListenFakeTCPServerMulti([]string, string) (net.PacketConn, error) {
 +	return nil, errFakeTCPUnsupported
 +}
-+
-+func IsFakeTCPPacketConn(net.PacketConn) bool {
-+	return false
-+}
 diff --git a/transport/hysteria/tsubasa/faketcp_test.go b/transport/hysteria/tsubasa/faketcp_test.go
 new file mode 100644
-index 0000000..114ef25
+index 0000000..9363990
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/faketcp_test.go
-@@ -0,0 +1,738 @@
+@@ -0,0 +1,844 @@
 +package tsubasa
 +
 +import (
@@ -7554,6 +7598,7 @@ index 0000000..114ef25
 +	m.once.Do(func() { close(m.closed) })
 +	return nil
 +}
++func (m *memFakeTCPWire) isFakeTCPConn() bool               { return true }
 +func (m *memFakeTCPWire) LocalAddr() net.Addr               { return m.addr }
 +func (m *memFakeTCPWire) SetDeadline(t time.Time) error     { m.readDL.set(t); return nil }
 +func (m *memFakeTCPWire) SetReadDeadline(t time.Time) error { m.readDL.set(t); return nil }
@@ -7782,12 +7827,117 @@ index 0000000..114ef25
 +		}
 +	}
 +}
++
++func TestFakeTCPDualListenUDPAndFakeTCP(t *testing.T) {
++	udpSrv, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatalf("listen udp srv: %v", err)
++	}
++	udpCliRaw, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		_ = udpSrv.Close()
++		t.Fatalf("listen udp cli: %v", err)
++	}
++	ftcpCliRaw, ftcpSrvRaw := newMemFakeTCPPair(false)
++
++	dual := CombineServerConns(udpSrv, ftcpSrvRaw)
++	if !IsFakeTCPPacketConn(dual) {
++		t.Fatal("CombineServerConns with FakeTCP extra must satisfy IsFakeTCPPacketConn")
++	}
++	srv, err := WrapServerPacketConnTsubasa(dual, TsubasaOptions{
++		Password: "dual-listen-pass",
++		MTU:      1400,
++		Window:   "none",
++		FakeTCP:  true,
++	})
++	if err != nil {
++		t.Fatalf("wrap dual server: %v", err)
++	}
++	defer srv.Close()
++
++	udpCli, err := WrapClientPacketConnTsubasa([]net.PacketConn{udpCliRaw}, udpSrv.LocalAddr(), TsubasaOptions{
++		Password: "dual-listen-pass",
++		MTU:      1400,
++		Window:   "none",
++		FakeTCP:  false,
++	})
++	if err != nil {
++		t.Fatalf("wrap udp cli: %v", err)
++	}
++	defer udpCli.Close()
++
++	ftcpCli, err := WrapClientPacketConnTsubasa([]net.PacketConn{ftcpCliRaw}, ftcpSrvRaw.addr, TsubasaOptions{
++		Password: "dual-listen-pass",
++		MTU:      1400,
++		Window:   "none",
++		FakeTCP:  true,
++	})
++	if err != nil {
++		t.Fatalf("wrap faketcp cli: %v", err)
++	}
++	defer ftcpCli.Close()
++
++	buf := make([]byte, 2048)
++	// UDP client -> server -> UDP client
++	udpMsg := []byte("hello over udp")
++	if _, err := udpCli.WriteTo(udpMsg, udpSrv.LocalAddr()); err != nil {
++		t.Fatalf("udp cli write: %v", err)
++	}
++	_ = srv.SetReadDeadline(time.Now().Add(2 * time.Second))
++	n, udpFrom, err := srv.ReadFrom(buf)
++	if err != nil || string(buf[:n]) != string(udpMsg) {
++		t.Fatalf("srv read udp: n=%d err=%v got=%q", n, err, string(buf[:n]))
++	}
++	if _, err := srv.WriteTo(udpMsg, udpFrom); err != nil {
++		t.Fatalf("srv write udp: %v", err)
++	}
++	_ = udpCli.SetReadDeadline(time.Now().Add(2 * time.Second))
++	n, _, err = udpCli.ReadFrom(buf)
++	if err != nil || string(buf[:n]) != string(udpMsg) {
++		t.Fatalf("udp cli read: n=%d err=%v got=%q", n, err, string(buf[:n]))
++	}
++
++	// FakeTCP client -> server -> FakeTCP client
++	ftcpMsg := []byte("hello over faketcp")
++	if _, err := ftcpCli.WriteTo(ftcpMsg, ftcpSrvRaw.addr); err != nil {
++		t.Fatalf("ftcp cli write: %v", err)
++	}
++	_ = srv.SetReadDeadline(time.Now().Add(2 * time.Second))
++	n, ftcpFrom, err := srv.ReadFrom(buf)
++	if err != nil || string(buf[:n]) != string(ftcpMsg) {
++		t.Fatalf("srv read faketcp: n=%d err=%v got=%q", n, err, string(buf[:n]))
++	}
++	if _, err := srv.WriteTo(ftcpMsg, ftcpFrom); err != nil {
++		t.Fatalf("srv write faketcp: %v", err)
++	}
++	_ = ftcpCli.SetReadDeadline(time.Now().Add(2 * time.Second))
++	n, _, err = ftcpCli.ReadFrom(buf)
++	if err != nil || string(buf[:n]) != string(ftcpMsg) {
++		t.Fatalf("ftcp cli read: n=%d err=%v got=%q", n, err, string(buf[:n]))
++	}
++
++	// Verify per-session MTU budgets: UDP=1400, FakeTCP=1400-12.
++	tsSrv := srv.(*tsServerPacketConn)
++	tsSrv.mu.RLock()
++	udpSess := tsSrv.byCanon[udpFrom.String()]
++	ftcpSess := tsSrv.byCanon[ftcpFrom.String()]
++	tsSrv.mu.RUnlock()
++	if udpSess == nil || ftcpSess == nil {
++		t.Fatalf("missing sessions: udp=%v ftcp=%v", udpSess != nil, ftcpSess != nil)
++	}
++	if got := udpSess.maxWire; got != 1400 {
++		t.Fatalf("udp session maxWire=%d, want 1400", got)
++	}
++	if got := ftcpSess.maxWire; got != 1400-tsFakeTCPWireOverhead {
++		t.Fatalf("faketcp session maxWire=%d, want %d", got, 1400-tsFakeTCPWireOverhead)
++	}
++}
 diff --git a/transport/hysteria/tsubasa/faketcp_windows.go b/transport/hysteria/tsubasa/faketcp_windows.go
 new file mode 100644
-index 0000000..b2d546d
+index 0000000..99cc062
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/faketcp_windows.go
-@@ -0,0 +1,625 @@
+@@ -0,0 +1,620 @@
 +//go:build windows
 +
 +package tsubasa
@@ -8407,11 +8557,6 @@ index 0000000..b2d546d
 +// ListenFakeTCPServerMulti is unsupported on Windows (serving FakeTCP is Linux-only).
 +func ListenFakeTCPServerMulti([]string, string) (net.PacketConn, error) {
 +	return nil, errFakeTCPUnsupported
-+}
-+
-+// IsFakeTCPPacketConn always returns false on Windows.
-+func IsFakeTCPPacketConn(net.PacketConn) bool {
-+	return false
 +}
 diff --git a/transport/hysteria/tsubasa/fec.go b/transport/hysteria/tsubasa/fec.go
 new file mode 100644
