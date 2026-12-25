@@ -5,34 +5,44 @@ Subject: [PATCH] feat(hysteria2): add tsubasa obfs layer and adaptive
  Brutal/BBR CC
 
 ---
- adapter/outbound/hysteria2.go                 |  100 +-
- listener/config/hysteria2.go                  |    9 +
- listener/inbound/hysteria2.go                 |   18 +
- listener/inbound/hysteria2_test.go            |   28 +
- listener/sing_hysteria2/server.go             |   66 +
- transport/hysteria/tsubasa/batch_linux.go     |  126 +
- transport/hysteria/tsubasa/batch_other.go     |   24 +
- transport/hysteria/tsubasa/conn.go            | 3961 +++++++++++++++++
- transport/hysteria/tsubasa/fec.go             | 1044 +++++
- transport/hysteria/tsubasa/fec_kernel.go      |   44 +
- .../hysteria/tsubasa/fec_kernel_amd64.go      |  112 +
- transport/hysteria/tsubasa/fec_kernel_amd64.s |  249 ++
- .../hysteria/tsubasa/fec_kernel_arm64.go      |   42 +
- transport/hysteria/tsubasa/fec_kernel_arm64.s |  150 +
- .../hysteria/tsubasa/fec_kernel_other.go      |    5 +
- .../hysteria/tsubasa/fec_kernel_ssse3_amd64.s |   76 +
- transport/hysteria/tsubasa/proto.go           | 1343 ++++++
- transport/hysteria/tsubasa/tsubasa_test.go    | 2569 +++++++++++
- transport/tuic/common/congestion.go           |   12 +-
- transport/tuic/congestion_v2/bbr_sender.go    |  830 +++-
- .../tuic/congestion_v2/bbr_sender_test.go     |  542 +++
- transport/tuic/congestion_v2/brutal.go        |  215 +-
- transport/tuic/congestion_v2/chance.go        |   75 +
- transport/tuic/congestion_v2/path_memory.go   |  178 +
- 24 files changed, 11731 insertions(+), 87 deletions(-)
+ adapter/outbound/hysteria2.go                      |  147 ++++++++++++++++++++-
+ listener/config/hysteria2.go                       |   10 ++++++++++
+ listener/inbound/hysteria2.go                      |   20 ++++++++++++++++++++
+ listener/inbound/hysteria2_test.go                 |   28 ++++++++++++++++++++
+ listener/sing_hysteria2/server.go                  |   87 ++++++++++++++++++++
+ transport/hysteria/tsubasa/batch_linux.go          |  126 ++++++++++++++++++++
+ transport/hysteria/tsubasa/batch_other.go          |   24 ++++++++++++++++++++
+ transport/hysteria/tsubasa/conn.go                 | 3992 ++++++++++++++++++++
+ transport/hysteria/tsubasa/faketcp.go              |  784 ++++++++++++++++++++
+ transport/hysteria/tsubasa/faketcp_fw.go           |  206 ++++++++++++++++++++
+ transport/hysteria/tsubasa/faketcp_linux.go        | 1220 ++++++++++++++++++++
+ transport/hysteria/tsubasa/faketcp_other.go        |   30 ++++++++++++++++++++
+ transport/hysteria/tsubasa/faketcp_test.go         |  654 ++++++++++++++++++++
+ transport/hysteria/tsubasa/fec.go                  | 1044 ++++++++++++++++++++
+ transport/hysteria/tsubasa/fec_kernel.go           |   44 ++++++++++++++++++++
+ transport/hysteria/tsubasa/fec_kernel_amd64.go     |  112 ++++++++++++++++++++
+ transport/hysteria/tsubasa/fec_kernel_amd64.s      |  249 ++++++++++++++++++++
+ transport/hysteria/tsubasa/fec_kernel_arm64.go     |   42 ++++++++++++++++++++
+ transport/hysteria/tsubasa/fec_kernel_arm64.s      |  150 ++++++++++++++++++++
+ transport/hysteria/tsubasa/fec_kernel_other.go     |    5 +++++
+ ...sport/hysteria/tsubasa/fec_kernel_ssse3_amd64.s |   76 ++++++++++++++++++++
+ transport/hysteria/tsubasa/proto.go                | 1343 ++++++++++++++++++++
+ transport/hysteria/tsubasa/tsubasa_test.go         | 2569 ++++++++++++++++++++
+ transport/tuic/common/congestion.go                |   12 ++++++------
+ transport/tuic/congestion_v2/bbr_sender.go         |  830 +++++++++++++++++++-
+ transport/tuic/congestion_v2/bbr_sender_test.go    |  542 ++++++++++++++++++++
+ transport/tuic/congestion_v2/brutal.go             |  215 +++++++++++++++-----
+ transport/tuic/congestion_v2/chance.go             |   75 ++++++++++++++++++++
+ transport/tuic/congestion_v2/path_memory.go        |  178 ++++++++++++++++++++
+ 29 files changed, 14727 insertions(+), 87 deletions(-)
  create mode 100644 transport/hysteria/tsubasa/batch_linux.go
  create mode 100644 transport/hysteria/tsubasa/batch_other.go
  create mode 100644 transport/hysteria/tsubasa/conn.go
+ create mode 100644 transport/hysteria/tsubasa/faketcp.go
+ create mode 100644 transport/hysteria/tsubasa/faketcp_fw.go
+ create mode 100644 transport/hysteria/tsubasa/faketcp_linux.go
+ create mode 100644 transport/hysteria/tsubasa/faketcp_other.go
+ create mode 100644 transport/hysteria/tsubasa/faketcp_test.go
  create mode 100644 transport/hysteria/tsubasa/fec.go
  create mode 100644 transport/hysteria/tsubasa/fec_kernel.go
  create mode 100644 transport/hysteria/tsubasa/fec_kernel_amd64.go
@@ -63,7 +73,7 @@ index 4731611..dce8668 100644
  	"github.com/metacubex/mihomo/transport/tuic/common"
  
  	"github.com/metacubex/http"
-@@ -50,6 +52,15 @@ type Hysteria2Option struct {
+@@ -50,6 +52,17 @@ type Hysteria2Option struct {
  	ObfsPassword      string     `proxy:"obfs-password,omitempty"`
  	ObfsMinPacketSize int        `proxy:"obfs-min-packet-size,omitempty"`
  	ObfsMaxPacketSize int        `proxy:"obfs-max-packet-size,omitempty"`
@@ -76,10 +86,12 @@ index 4731611..dce8668 100644
 +	ObfsMTU           int        `proxy:"obfs-mtu,omitempty"`
 +	ObfsPorts         string     `proxy:"obfs-ports,omitempty"`
 +	ObfsPadFrac       float64    `proxy:"obfs-pad-frac,omitempty"`
++	ObfsFakeTCP       bool       `proxy:"obfs-faketcp,omitempty"`
++	ObfsFakeTCPPorts  string     `proxy:"obfs-faketcp-ports,omitempty"`
  	SNI               string     `proxy:"sni,omitempty"`
  	ECHOpts           ECHOptions `proxy:"ech-opts,omitempty"`
  	SkipCertVerify    bool       `proxy:"skip-cert-verify,omitempty"`
-@@ -146,6 +157,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
+@@ -146,6 +159,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
  	var salamanderPassword string
  	var geckoPassword string
  	var geckoMinPacketSize, geckoMaxPacketSize int
@@ -87,7 +99,7 @@ index 4731611..dce8668 100644
  	if len(option.Obfs) > 0 {
  		if option.ObfsPassword == "" {
  			return nil, errors.New("missing obfs password")
-@@ -157,6 +169,8 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
+@@ -157,6 +171,8 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
  			geckoPassword = option.ObfsPassword
  			geckoMinPacketSize = option.ObfsMinPacketSize
  			geckoMaxPacketSize = option.ObfsMaxPacketSize
@@ -96,7 +108,7 @@ index 4731611..dce8668 100644
  		default:
  			return nil, fmt.Errorf("unknown obfs type: %s", option.Obfs)
  		}
-@@ -203,6 +217,32 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
+@@ -203,6 +219,57 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
  		MaxStreamReceiveWindow:         option.MaxStreamReceiveWindow,
  		InitialConnectionReceiveWindow: option.InitialConnectionReceiveWindow,
  		MaxConnectionReceiveWindow:     option.MaxConnectionReceiveWindow,
@@ -116,7 +128,32 @@ index 4731611..dce8668 100644
 +			Ports:     option.ObfsPorts,
 +			PadFrac:   option.ObfsPadFrac,
 +		}
-+		if option.DialerProxy != "" || option.Interface != "" || option.RoutingMark != 0 || option.DialerForAPI != nil {
++		if option.ObfsFakeTCP {
++			if option.DialerProxy != "" {
++				return nil, errors.New("obfs-faketcp cannot be used with dialer-proxy")
++			}
++			if option.RealmOpts.Enable {
++				return nil, errors.New("obfs-faketcp cannot be used with realm")
++			}
++			tsubasaOpts.FakeTCP = true
++			tsubasaOpts.FakeTCPPorts = option.ObfsFakeTCPPorts
++			if err := tsubasa.ValidateTsubasaOptions(tsubasaOpts); err != nil {
++				return nil, err
++			}
++			optIface := option.Interface
++			optMark := option.RoutingMark
++			tsubasaOpts.WayOut = func(remote net.Addr) (netip.Addr, bool) {
++				iface := optIface
++				if iface == "" {
++					iface = dialer.DefaultInterface.Load()
++				}
++				mark := optMark
++				if mark == 0 {
++					mark = int(dialer.DefaultRoutingMark.Load())
++				}
++				return tsubasa.FakeTCPWayOut(remote, iface, mark)
++			}
++		} else if option.DialerProxy != "" || option.Interface != "" || option.RoutingMark != 0 || option.DialerForAPI != nil {
 +			tsubasaOpts.WayOut = func(net.Addr) (netip.Addr, bool) { return netip.Addr{}, false }
 +		} else {
 +			tsubasaOpts.WayOut = func(remote net.Addr) (netip.Addr, bool) {
@@ -129,7 +166,7 @@ index 4731611..dce8668 100644
  	}
  
  	clientOptions := hysteria2.ClientOptions{
-@@ -221,12 +261,26 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
+@@ -221,12 +288,28 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
  		UdpMTU:             option.UdpMTU,
  		ServerAddress:      M.ParseSocksaddr(addr),
  		PacketListener:     outbound.dialer,
@@ -151,6 +188,8 @@ index 4731611..dce8668 100644
 +					inner:           pDialer,
 +					paths:           paths,
 +					disableDialPath: disableDialPath,
++					iface:           option.Interface,
++					mark:            option.RoutingMark,
 +					opts:            tsubasaOpts,
 +				}
 +			}
@@ -158,7 +197,7 @@ index 4731611..dce8668 100644
  		}),
  		SetBBRCongestion: func(quicConn *quic.Conn) {
  			common.SetCongestionController(quicConn, "bbr", option.CWND, option.BBRProfile)
-@@ -319,3 +373,45 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
+@@ -319,3 +402,63 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
  
  	return outbound, nil
  }
@@ -167,6 +206,8 @@ index 4731611..dce8668 100644
 +	inner           qtls.PacketDialer
 +	paths           int
 +	disableDialPath bool
++	iface           string
++	mark            int
 +	opts            tsubasa.TsubasaOptions
 +}
 +
@@ -177,6 +218,22 @@ index 4731611..dce8668 100644
 +	}
 +	if n > 16 {
 +		n = 16
++	}
++	if d.opts.FakeTCP {
++		opts := d.opts
++		if opts.FakeTCPInterface == "" {
++			opts.FakeTCPInterface = d.iface
++		}
++		if opts.FakeTCPInterface == "" {
++			opts.FakeTCPInterface = dialer.DefaultInterface.Load()
++		}
++		if opts.FakeTCPMark == 0 {
++			opts.FakeTCPMark = d.mark
++		}
++		if opts.FakeTCPMark == 0 {
++			opts.FakeTCPMark = int(dialer.DefaultRoutingMark.Load())
++		}
++		return tsubasa.DialClientPacketConnTsubasaFakeTCP(net.UDPAddrFromAddrPort(rAddrPort), n, opts)
 +	}
 +	conns := make([]net.PacketConn, 0, n)
 +	for i := 0; i < n; i++ {
@@ -208,7 +265,7 @@ diff --git a/listener/config/hysteria2.go b/listener/config/hysteria2.go
 index 16a3ce8..204e479 100644
 --- a/listener/config/hysteria2.go
 +++ b/listener/config/hysteria2.go
-@@ -14,6 +14,15 @@ type Hysteria2Server struct {
+@@ -14,6 +14,16 @@ type Hysteria2Server struct {
  	ObfsPassword          string            `yaml:"obfs-password" json:"obfs-password,omitempty"`
  	ObfsMinPacketSize     int               `yaml:"obfs-min-packet-size" json:"obfs-min-packet-size,omitempty"`
  	ObfsMaxPacketSize     int               `yaml:"obfs-max-packet-size" json:"obfs-max-packet-size,omitempty"`
@@ -221,6 +278,7 @@ index 16a3ce8..204e479 100644
 +	ObfsPorts             string            `yaml:"obfs-ports" json:"obfs-ports,omitempty"`
 +	ObfsMaxRate           string            `yaml:"obfs-max-rate" json:"obfs-max-rate,omitempty"`
 +	ObfsPadFrac           float64           `yaml:"obfs-pad-frac" json:"obfs-pad-frac,omitempty"`
++	ObfsFakeTCP           bool              `yaml:"obfs-faketcp" json:"obfs-faketcp,omitempty"`
  	Certificate           string            `yaml:"certificate" json:"certificate"`
  	PrivateKey            string            `yaml:"private-key" json:"private-key"`
  	ClientAuthType        string            `yaml:"client-auth-type" json:"client-auth-type,omitempty"`
@@ -228,7 +286,7 @@ diff --git a/listener/inbound/hysteria2.go b/listener/inbound/hysteria2.go
 index dcf315e..5d83c2e 100644
 --- a/listener/inbound/hysteria2.go
 +++ b/listener/inbound/hysteria2.go
-@@ -16,6 +16,15 @@ type Hysteria2Option struct {
+@@ -16,6 +16,16 @@ type Hysteria2Option struct {
  	ObfsPassword          string            `inbound:"obfs-password,omitempty"`
  	ObfsMinPacketSize     int               `inbound:"obfs-min-packet-size,omitempty"`
  	ObfsMaxPacketSize     int               `inbound:"obfs-max-packet-size,omitempty"`
@@ -241,10 +299,11 @@ index dcf315e..5d83c2e 100644
 +	ObfsPorts             string            `inbound:"obfs-ports,omitempty"`
 +	ObfsMaxRate           string            `inbound:"obfs-max-rate,omitempty"`
 +	ObfsPadFrac           float64           `inbound:"obfs-pad-frac,omitempty"`
++	ObfsFakeTCP           bool              `inbound:"obfs-faketcp,omitempty"`
  	Certificate           string            `inbound:"certificate"`
  	PrivateKey            string            `inbound:"private-key"`
  	ClientAuthType        string            `inbound:"client-auth-type,omitempty"`
-@@ -104,6 +113,15 @@ func NewHysteria2(options *Hysteria2Option) (*Hysteria2, error) {
+@@ -104,6 +114,16 @@ func NewHysteria2(options *Hysteria2Option) (*Hysteria2, error) {
  			ObfsPassword:          options.ObfsPassword,
  			ObfsMinPacketSize:     options.ObfsMinPacketSize,
  			ObfsMaxPacketSize:     options.ObfsMaxPacketSize,
@@ -257,6 +316,7 @@ index dcf315e..5d83c2e 100644
 +			ObfsPorts:             options.ObfsPorts,
 +			ObfsMaxRate:           options.ObfsMaxRate,
 +			ObfsPadFrac:           options.ObfsPadFrac,
++			ObfsFakeTCP:           options.ObfsFakeTCP,
  			Certificate:           options.Certificate,
  			PrivateKey:            options.PrivateKey,
  			ClientAuthType:        options.ClientAuthType,
@@ -325,7 +385,7 @@ index 08f9cbc..70232d7 100644
  		default:
  			return nil, fmt.Errorf("unknown obfs type: %s", config.Obfs)
  		}
-@@ -211,6 +215,32 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
+@@ -211,6 +215,36 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
  		MaxStreamReceiveWindow:         config.MaxStreamReceiveWindow,
  		InitialConnectionReceiveWindow: config.InitialConnectionReceiveWindow,
  		MaxConnectionReceiveWindow:     config.MaxConnectionReceiveWindow,
@@ -346,11 +406,15 @@ index 08f9cbc..70232d7 100644
 +			Ports:     config.ObfsPorts,
 +			MaxRate:   config.ObfsMaxRate,
 +			PadFrac:   config.ObfsPadFrac,
++			FakeTCP:   config.ObfsFakeTCP,
 +		}
 +		if err := tsubasa.ValidateTsubasaOptions(tsubasaOpts); err != nil {
 +			return nil, err
 +		}
 +		if realmOptions != nil {
++			if tsubasaOpts.FakeTCP {
++				return nil, errors.New("obfs-faketcp cannot be used with realm")
++			}
 +			obfsWrapper = func(conn net.PacketConn) (net.PacketConn, error) {
 +				return tsubasa.WrapServerPacketConnTsubasa(conn, tsubasaOpts)
 +			}
@@ -358,7 +422,7 @@ index 08f9cbc..70232d7 100644
  	}
  
  	service, err := hysteria2.NewService[string](hysteria2.ServiceOptions{
-@@ -230,6 +260,7 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
+@@ -230,6 +264,7 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
  		MasqueradeHandler:     masqueradeHandler,
  		UdpMTU:                config.UdpMTU,
  		RealmOptions:          realmOptions,
@@ -366,12 +430,29 @@ index 08f9cbc..70232d7 100644
  		SetBBRCongestion: func(quicConn *quic.Conn) {
  			common.SetCongestionController(quicConn, "bbr", config.CWND, config.BBRProfile)
  		},
-@@ -246,6 +277,37 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
+@@ -246,6 +281,54 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
  	}
  	service.UpdateUsers(userNameList, userPasswordList)
  
 +	if useTsubasaObfs && realmOptions == nil {
 +		addrs := strings.Split(config.Listen, ",")
++		if tsubasaOpts.FakeTCP {
++			ftcpConn, err := tsubasa.ListenFakeTCPServerMulti(addrs, tsubasaOpts.Ports)
++			if err != nil {
++				return nil, err
++			}
++			wrapped, err := tsubasa.WrapServerPacketConnTsubasa(ftcpConn, tsubasaOpts)
++			if err != nil {
++				_ = ftcpConn.Close()
++				return nil, err
++			}
++			sl.udpListeners = append(sl.udpListeners, wrapped)
++			sl.services = append(sl.services, service)
++			go func() {
++				_ = service.Start(wrapped)
++			}()
++			return sl, nil
++		}
 +		conns := make([]net.PacketConn, 0, len(addrs))
 +		for _, addr := range addrs {
 +			ul, err := lc.ListenPacket(context.Background(), "udp", addr)
@@ -404,7 +485,7 @@ index 08f9cbc..70232d7 100644
  	for _, addr := range strings.Split(config.Listen, ",") {
  		addr := addr
  		_service := *service
-@@ -295,6 +357,10 @@ func (l *Listener) Config() string {
+@@ -295,6 +378,10 @@ func (l *Listener) Config() string {
  
  func (l *Listener) AddrList() (addrList []net.Addr) {
  	for _, lis := range l.udpListeners {
@@ -579,10 +660,10 @@ index 0000000..b355f97
 +func (r *tsBatchReader) item(i int) ([]byte, net.Addr) { return nil, nil }
 diff --git a/transport/hysteria/tsubasa/conn.go b/transport/hysteria/tsubasa/conn.go
 new file mode 100644
-index 0000000..2655470
+index 0000000..2df2676
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/conn.go
-@@ -0,0 +1,3961 @@
+@@ -0,0 +1,3992 @@
 +package tsubasa
 +
 +import (
@@ -735,9 +816,15 @@ index 0000000..2655470
 +	MTU       int
 +	Ports     string  // optional server port list/range e.g. "20000-20063" or "443,20000-20007"
 +	MaxRate   string  // optional server global egress cap e.g. "100M" (bits/sec)
-+	PadFrac   float64 // optional padding/decoy traffic budget fraction (0..0.5, 0 disables)
-+	DialPath  func() (net.PacketConn, error)
-+	WayOut    func(net.Addr) (netip.Addr, bool)
++	PadFrac          float64 // optional padding/decoy traffic budget fraction (0..0.5, 0 disables)
++	FakeTCP          bool    // optional FakeTCP transport (Linux/Android raw socket, opt-in)
++	FakeTCPPorts     string  // optional client local port range e.g. "40000-40063"
++	FakeTCPInterface string  // optional SO_BINDTODEVICE for FakeTCP raw socket/probe
++	FakeTCPMark      int     // optional SO_MARK for FakeTCP raw socket/probe
++	DialPath         func() (net.PacketConn, error)
++	DialPathTo       func(net.Addr) (net.PacketConn, error)
++	OnClose          func() error
++	WayOut           func(net.Addr) (netip.Addr, bool)
 +}
 +
 +func (o *TsubasaOptions) normalizedPadFrac() (float64, error) {
@@ -780,6 +867,9 @@ index 0000000..2655470
 +	maxWire = o.MTU
 +	if maxWire <= 0 {
 +		maxWire = tsDefaultMTU
++	}
++	if o.FakeTCP {
++		maxWire -= tsFakeTCPWireOverhead
 +	}
 +	if maxWire < 512 {
 +		maxWire = 512
@@ -2712,6 +2802,11 @@ index 0000000..2655470
 +	if _, err := opts.normalizedPadFrac(); err != nil {
 +		return err
 +	}
++	if opts.FakeTCP && opts.FakeTCPPorts != "" {
++		if _, err := tsParseFakeTCPPortRange(opts.FakeTCPPorts); err != nil {
++			return err
++		}
++	}
 +	return nil
 +}
 +
@@ -2723,6 +2818,8 @@ index 0000000..2655470
 +	pathRemote [tsMaxPaths]net.Addr
 +	nOpen      int
 +	dialPath   func() (net.PacketConn, error)
++	dialPathTo func(net.Addr) (net.PacketConn, error)
++	onClose    func() error
 +	wayOut     func(net.Addr) (netip.Addr, bool)
 +	origIP     netip.Addr
 +	cfgPorts   []uint16
@@ -2796,6 +2893,8 @@ index 0000000..2655470
 +	c := &tsClientPacketConn{
 +		nOpen:      len(conns),
 +		dialPath:   opts.DialPath,
++		dialPathTo: opts.DialPathTo,
++		onClose:    opts.OnClose,
 +		wayOut:     wayOut,
 +		origIP:     origIP,
 +		cfgPorts:   cfgPorts,
@@ -2825,7 +2924,7 @@ index 0000000..2655470
 +	if autoCal {
 +		go c.calibrateLoop()
 +	}
-+	if c.dialPath != nil {
++	if c.dialPath != nil || c.dialPathTo != nil {
 +		go c.exploreLoop(tsExploreFirst, tsExploreMost, tsExploreEvery, tsExploreSettle, tsExploreTryFor)
 +	}
 +	return c, nil
@@ -3153,7 +3252,16 @@ index 0000000..2655470
 +}
 +
 +func (c *tsClientPacketConn) swapTrialSocket(path uint8, port uint16) error {
-+	conn, err := c.dialPath()
++	target := c.addrWithPort(port)
++	var (
++		conn net.PacketConn
++		err  error
++	)
++	if c.dialPathTo != nil {
++		conn, err = c.dialPathTo(target)
++	} else {
++		conn, err = c.dialPath()
++	}
 +	if err != nil {
 +		return err
 +	}
@@ -3164,7 +3272,6 @@ index 0000000..2655470
 +		tsGrowSocketBuffer(u.SetWriteBuffer, tsClientSocketBuffer)
 +	}
 +	bw := newTsBatchWriter(conn)
-+	target := c.addrWithPort(port)
 +	c.connMu.Lock()
 +	if c.closed {
 +		c.connMu.Unlock()
@@ -3958,6 +4065,11 @@ index 0000000..2655470
 +			}
 +		}
 +		c.connMu.Unlock()
++		if c.onClose != nil {
++			if e := c.onClose(); e != nil && err == nil {
++				err = e
++			}
++		}
 +	})
 +	return err
 +}
@@ -4543,6 +4655,2930 @@ index 0000000..2655470
 +		}
 +	}
 +	return err
++}
+diff --git a/transport/hysteria/tsubasa/faketcp.go b/transport/hysteria/tsubasa/faketcp.go
+new file mode 100644
+index 0000000..e7bcbca
+--- /dev/null
++++ b/transport/hysteria/tsubasa/faketcp.go
+@@ -0,0 +1,784 @@
++package tsubasa
++
++import (
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"math/bits"
++	"net"
++	"net/netip"
++	"sort"
++	"strconv"
++	"strings"
++	"sync"
++)
++
++const (
++	// tsFakeTCPWireOverhead is the extra wire cost per datagram of TCP (20B)
++	// over UDP (8B) for both IPv4 and IPv6.
++	tsFakeTCPWireOverhead       = 12
++	tsDefaultFakeTCPClientPorts = "40000-40063"
++
++	tsFakeTCPFlagFIN = 1 << 0
++	tsFakeTCPFlagSYN = 1 << 1
++	tsFakeTCPFlagRST = 1 << 2
++	tsFakeTCPFlagPSH = 1 << 3
++	tsFakeTCPFlagACK = 1 << 4
++
++	tsFakeTCPIPv4HdrLen = 20
++	tsFakeTCPHdrLen     = 20
++	tsFakeTCPMaxPayload = 0xFFFF - tsFakeTCPIPv4HdrLen - tsFakeTCPHdrLen
++
++	tsFakeTCPMSS            = 1460
++	tsFakeTCPSYNWindow      = 64240
++	tsFakeTCPDialerTTL      = 128
++	tsFakeTCPDialerScale    = 8
++	tsFakeTCPDialerWindow   = 262656
++	tsFakeTCPDialerMost     = 65535 << 8
++	tsFakeTCPListenerTTL    = 64
++	tsFakeTCPListenerScale  = 7
++	tsFakeTCPListenerWindow = 64128
++	tsFakeTCPListenerMost   = 3 << 20
++)
++
++var (
++	errFakeTCPUnsupported = errors.New("tsubasa: faketcp is unsupported on this platform")
++	errFakeTCPShort       = errors.New("tsubasa faketcp: packet too short")
++	errFakeTCPNotTCP      = errors.New("tsubasa faketcp: not an IPv4/TCP packet")
++	errFakeTCPChecksum    = errors.New("tsubasa faketcp: bad TCP checksum")
++)
++
++func tsMinInt(a, b int) int {
++	if a < b {
++		return a
++	}
++	return b
++}
++
++func tsMinU32(a, b uint32) uint32 {
++	if a < b {
++		return a
++	}
++	return b
++}
++
++type tsPortRange struct {
++	first uint16
++	last  uint16
++}
++
++func (r tsPortRange) has(p uint16) bool {
++	return p >= r.first && p <= r.last
++}
++
++func (r tsPortRange) spelt(sep string) string {
++	if r.first == r.last {
++		return strconv.Itoa(int(r.first))
++	}
++	return strconv.Itoa(int(r.first)) + sep + strconv.Itoa(int(r.last))
++}
++
++func tsCoalescePortRanges(ports []uint16) []tsPortRange {
++	if len(ports) == 0 {
++		return nil
++	}
++	cp := make([]uint16, 0, len(ports))
++	for _, p := range ports {
++		if p > 0 {
++			cp = append(cp, p)
++		}
++	}
++	if len(cp) == 0 {
++		return nil
++	}
++	sort.Slice(cp, func(i, j int) bool { return cp[i] < cp[j] })
++	out := make([]tsPortRange, 0, 4)
++	cur := tsPortRange{first: cp[0], last: cp[0]}
++	for _, p := range cp[1:] {
++		if p == cur.last {
++			continue
++		}
++		if p == cur.last+1 {
++			cur.last = p
++			continue
++		}
++		out = append(out, cur)
++		cur = tsPortRange{first: p, last: p}
++	}
++	out = append(out, cur)
++	return out
++}
++
++func tsParseFakeTCPPortRange(s string) (tsPortRange, error) {
++	s = strings.TrimSpace(s)
++	if s == "" {
++		s = tsDefaultFakeTCPClientPorts
++	}
++	if strings.Contains(s, ",") {
++		return tsPortRange{}, fmt.Errorf("tsubasa: faketcpPorts must be a single port or LO-HI range: %q", s)
++	}
++	if idx := strings.IndexByte(s, '-'); idx >= 0 {
++		loStr := strings.TrimSpace(s[:idx])
++		hiStr := strings.TrimSpace(s[idx+1:])
++		if loStr == "" || hiStr == "" || strings.Contains(hiStr, "-") {
++			return tsPortRange{}, fmt.Errorf("tsubasa: invalid faketcpPorts range: %q", s)
++		}
++		lo, err := strconv.Atoi(loStr)
++		if err != nil || lo < 1 || lo > 65535 {
++			return tsPortRange{}, fmt.Errorf("tsubasa: invalid faketcpPorts start: %q", loStr)
++		}
++		hi, err := strconv.Atoi(hiStr)
++		if err != nil || hi < 1 || hi > 65535 || hi < lo {
++			return tsPortRange{}, fmt.Errorf("tsubasa: invalid faketcpPorts end: %q", hiStr)
++		}
++		return tsPortRange{first: uint16(lo), last: uint16(hi)}, nil
++	}
++	p, err := strconv.Atoi(s)
++	if err != nil || p < 1 || p > 65535 {
++		return tsPortRange{}, fmt.Errorf("tsubasa: invalid faketcpPorts value: %q", s)
++	}
++	return tsPortRange{first: uint16(p), last: uint16(p)}, nil
++}
++
++func tsMergeFakeTCPServerPorts(base []uint16, extra string) ([]uint16, error) {
++	parsed, err := tsParsePorts(extra)
++	if err != nil {
++		return nil, err
++	}
++	seen := make(map[uint16]bool, len(base)+len(parsed))
++	out := make([]uint16, 0, len(base)+len(parsed))
++	add := func(p uint16) {
++		if p == 0 || seen[p] {
++			return
++		}
++		seen[p] = true
++		out = append(out, p)
++	}
++	for _, p := range base {
++		add(p)
++	}
++	for _, p := range parsed {
++		add(p)
++	}
++	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
++	if len(out) > tsMaxPorts {
++		out = out[:tsMaxPorts]
++	}
++	if len(out) == 0 {
++		return nil, errors.New("tsubasa: faketcp server requires at least one port")
++	}
++	return out, nil
++}
++
++func tsAddrToNetip(addr net.Addr) (netip.AddrPort, bool) {
++	if addr == nil {
++		return netip.AddrPort{}, false
++	}
++	if ua, ok := addr.(*net.UDPAddr); ok && ua != nil {
++		ap := ua.AddrPort()
++		return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), ap.IsValid()
++	}
++	ap, err := netip.ParseAddrPort(addr.String())
++	if err != nil {
++		return netip.AddrPort{}, false
++	}
++	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), true
++}
++
++// tsBPFInsn is a portable representation of a classic BPF instruction.
++type tsBPFInsn struct {
++	Code uint16
++	Jt   uint8
++	Jf   uint8
++	K    uint32
++}
++
++// buildFakeTCPBPFFilter builds a classic BPF program accepting TCP segments
++// whose destination port falls in any of ranges.
++// For IPv4, the raw socket delivers packets starting at the IPv4 header.
++// For IPv6 (without IPV6_HDRINCL), the raw socket delivers packets starting at
++// the TCP header (RFC 3542), so TCP dst port is at offset 2.
++func buildFakeTCPBPFFilter(ranges []tsPortRange, isV6 bool) []tsBPFInsn {
++	const (
++		ldB    = 0x30 // BPF_LD|BPF_B|BPF_ABS
++		ldhAbs = 0x28 // BPF_LD|BPF_H|BPF_ABS
++		andK   = 0x54 // BPF_ALU|BPF_AND|BPF_K
++		lshK   = 0x64 // BPF_ALU|BPF_LSH|BPF_K
++		tax    = 0x07 // BPF_MISC|BPF_TAX
++		ldhInd = 0x48 // BPF_LD|BPF_H|BPF_IND
++		jeqK   = 0x15 // BPF_JMP|BPF_JEQ|BPF_K
++		jgtK   = 0x25 // BPF_JMP|BPF_JGT|BPF_K
++		jgeK   = 0x35 // BPF_JMP|BPF_JGE|BPF_K
++		retK   = 0x06 // BPF_RET|BPF_K
++	)
++	var prog []tsBPFInsn
++	if isV6 {
++		prog = append(prog, tsBPFInsn{Code: ldhAbs, K: 2})
++	} else {
++		prog = append(prog,
++			tsBPFInsn{Code: ldB, K: 0},     // A = IP[0]
++			tsBPFInsn{Code: andK, K: 0x0f}, // A &= 0x0f
++			tsBPFInsn{Code: lshK, K: 2},    // A <<= 2 (IHL*4)
++			tsBPFInsn{Code: tax},           // X = A
++			tsBPFInsn{Code: ldhInd, K: 2},  // A = [X+2] = TCP dst port
++		)
++	}
++	checkLen := 0
++	for _, r := range ranges {
++		if r.first == r.last {
++			checkLen++
++		} else {
++			checkLen += 2
++		}
++	}
++	acceptIdx := len(prog) + checkLen + 1 // dropIdx is acceptIdx - 1
++	for _, r := range ranges {
++		if r.first == r.last {
++			i := len(prog)
++			prog = append(prog, tsBPFInsn{
++				Code: jeqK,
++				Jt:   uint8(acceptIdx - i - 1),
++				Jf:   0,
++				K:    uint32(r.first),
++			})
++		} else {
++			i := len(prog) + 1
++			prog = append(prog,
++				tsBPFInsn{Code: jgeK, Jt: 0, Jf: 1, K: uint32(r.first)},
++				tsBPFInsn{Code: jgtK, Jt: 0, Jf: uint8(acceptIdx - i - 1), K: uint32(r.last)},
++			)
++		}
++	}
++	prog = append(prog,
++		tsBPFInsn{Code: retK, K: 0},          // drop
++		tsBPFInsn{Code: retK, K: 0xFFFFFFFF}, // accept whole packet
++	)
++	return prog
++}
++
++type tsFakeTCPSegment struct {
++	srcIP, dstIP     [4]byte
++	srcPort, dstPort uint16
++	seq, ack         uint32
++	flags            uint8
++	payload          []byte
++	options          []byte
++	window           uint16
++	id               uint16
++	ttl              uint8
++}
++
++func tsBuildFakeTCPPacketV4(s tsFakeTCPSegment) []byte {
++	hdr := tsFakeTCPHdrLen + len(s.options)
++	total := tsFakeTCPIPv4HdrLen + hdr + len(s.payload)
++	if total > 0xFFFF {
++		return nil
++	}
++	b := make([]byte, total)
++
++	b[0] = 0x45 // version 4, IHL 5
++	binary.BigEndian.PutUint16(b[2:4], uint16(total))
++	binary.BigEndian.PutUint16(b[4:6], s.id)
++	b[6] = 0x40 // don't fragment
++	b[8] = s.ttl
++	b[9] = 6 // TCP
++	copy(b[12:16], s.srcIP[:])
++	copy(b[16:20], s.dstIP[:])
++	binary.BigEndian.PutUint16(b[10:12], tsChecksum(b[:tsFakeTCPIPv4HdrLen]))
++
++	t := b[tsFakeTCPIPv4HdrLen:]
++	binary.BigEndian.PutUint16(t[0:2], s.srcPort)
++	binary.BigEndian.PutUint16(t[2:4], s.dstPort)
++	binary.BigEndian.PutUint32(t[4:8], s.seq)
++	binary.BigEndian.PutUint32(t[8:12], s.ack)
++	t[12] = byte(hdr/4) << 4
++	t[13] = s.flags
++	binary.BigEndian.PutUint16(t[14:16], s.window)
++	copy(t[tsFakeTCPHdrLen:], s.options)
++	copy(t[hdr:], s.payload)
++	binary.BigEndian.PutUint16(t[16:18], tsTCPChecksumV4(s.srcIP, s.dstIP, t[:hdr], s.payload))
++	return b
++}
++
++func tsParseFakeTCPPacketV4(b []byte) (tsFakeTCPSegment, error) {
++	var s tsFakeTCPSegment
++	if len(b) < tsFakeTCPIPv4HdrLen {
++		return s, errFakeTCPShort
++	}
++	if b[0]>>4 != 4 || b[9] != 6 {
++		return s, errFakeTCPNotTCP
++	}
++	ihl := int(b[0]&0x0F) * 4
++	if ihl < tsFakeTCPIPv4HdrLen || len(b) < ihl+tsFakeTCPHdrLen {
++		return s, errFakeTCPShort
++	}
++	copy(s.srcIP[:], b[12:16])
++	copy(s.dstIP[:], b[16:20])
++	total := int(binary.BigEndian.Uint16(b[2:4]))
++	if total < ihl+tsFakeTCPHdrLen || total > len(b) {
++		return s, errFakeTCPShort
++	}
++	t := b[ihl:total]
++	dataOff := int(t[12]>>4) * 4
++	if dataOff < tsFakeTCPHdrLen || dataOff > len(t) {
++		return s, errFakeTCPShort
++	}
++	s.srcPort = binary.BigEndian.Uint16(t[0:2])
++	s.dstPort = binary.BigEndian.Uint16(t[2:4])
++	s.seq = binary.BigEndian.Uint32(t[4:8])
++	s.ack = binary.BigEndian.Uint32(t[8:12])
++	s.flags = t[13]
++	s.window = binary.BigEndian.Uint16(t[14:16])
++	s.options = t[tsFakeTCPHdrLen:dataOff]
++	s.id = binary.BigEndian.Uint16(b[4:6])
++	s.ttl = b[8]
++	s.payload = t[dataOff:]
++	if tsTCPChecksumV4(s.srcIP, s.dstIP, t, nil) != 0 {
++		return s, errFakeTCPChecksum
++	}
++	return s, nil
++}
++
++// tsBuildFakeTCPPacketV6 marshals a pure TCP segment (no IPv6 header).
++// The checksum field [16:18] is left 0 so Linux IPV6_CHECKSUM=16 computes it.
++func tsBuildFakeTCPPacketV6(s tsFakeTCPSegment) []byte {
++	hdr := tsFakeTCPHdrLen + len(s.options)
++	total := hdr + len(s.payload)
++	if total > 0xFFFF {
++		return nil
++	}
++	t := make([]byte, total)
++	binary.BigEndian.PutUint16(t[0:2], s.srcPort)
++	binary.BigEndian.PutUint16(t[2:4], s.dstPort)
++	binary.BigEndian.PutUint32(t[4:8], s.seq)
++	binary.BigEndian.PutUint32(t[8:12], s.ack)
++	t[12] = byte(hdr/4) << 4
++	t[13] = s.flags
++	binary.BigEndian.PutUint16(t[14:16], s.window)
++	copy(t[tsFakeTCPHdrLen:], s.options)
++	copy(t[hdr:], s.payload)
++	return t
++}
++
++// tsParseFakeTCPPacketV6 decodes a pure TCP segment delivered by an AF_INET6
++// SOCK_RAW IPPROTO_TCP socket (kernel already stripped the IPv6 header and
++// verified the TCP checksum).
++func tsParseFakeTCPPacketV6(t []byte) (tsFakeTCPSegment, error) {
++	var s tsFakeTCPSegment
++	if len(t) < tsFakeTCPHdrLen {
++		return s, errFakeTCPShort
++	}
++	dataOff := int(t[12]>>4) * 4
++	if dataOff < tsFakeTCPHdrLen || dataOff > len(t) {
++		return s, errFakeTCPShort
++	}
++	s.srcPort = binary.BigEndian.Uint16(t[0:2])
++	s.dstPort = binary.BigEndian.Uint16(t[2:4])
++	s.seq = binary.BigEndian.Uint32(t[4:8])
++	s.ack = binary.BigEndian.Uint32(t[8:12])
++	s.flags = t[13]
++	s.window = binary.BigEndian.Uint16(t[14:16])
++	s.options = t[tsFakeTCPHdrLen:dataOff]
++	s.payload = t[dataOff:]
++	return s, nil
++}
++
++func tsChecksum(b []byte) uint16 { return tsCsumFinish(tsCsumAdd(0, b)) }
++
++func tsCsumAdd(s uint64, b []byte) uint64 {
++	var c uint64
++	for ; len(b) >= 64; b = b[64:] {
++		s, c = bits.Add64(s, binary.LittleEndian.Uint64(b), 0)
++		s, c = bits.Add64(s, binary.LittleEndian.Uint64(b[8:]), c)
++		s, c = bits.Add64(s, binary.LittleEndian.Uint64(b[16:]), c)
++		s, c = bits.Add64(s, binary.LittleEndian.Uint64(b[24:]), c)
++		s, c = bits.Add64(s, binary.LittleEndian.Uint64(b[32:]), c)
++		s, c = bits.Add64(s, binary.LittleEndian.Uint64(b[40:]), c)
++		s, c = bits.Add64(s, binary.LittleEndian.Uint64(b[48:]), c)
++		s, c = bits.Add64(s, binary.LittleEndian.Uint64(b[56:]), c)
++		s += c
++	}
++	for len(b) > 0 {
++		var last [8]byte
++		n := copy(last[:], b)
++		s, c = bits.Add64(s, binary.LittleEndian.Uint64(last[:]), 0)
++		s += c
++		b = b[n:]
++	}
++	return s
++}
++
++func tsCsumFinish(s uint64) uint16 {
++	for s>>16 != 0 {
++		s = (s & 0xffff) + (s >> 16)
++	}
++	return ^bits.ReverseBytes16(uint16(s))
++}
++
++func tsTCPChecksumV4(src, dst [4]byte, tcp, payload []byte) uint16 {
++	tcpLen := len(tcp)
++	if len(payload) > 0 {
++		tcpLen = len(tcp) + len(payload)
++	}
++	var pseudo [12]byte
++	copy(pseudo[0:4], src[:])
++	copy(pseudo[4:8], dst[:])
++	pseudo[9] = 6
++	binary.BigEndian.PutUint16(pseudo[10:12], uint16(tcpLen))
++	return tsCsumFinish(tsCsumAdd(tsCsumAdd(tsCsumAdd(0, pseudo[:]), tcp), payload))
++}
++
++func tsTCPChecksumV6(src, dst [16]byte, tcp, payload []byte) uint16 {
++	tcpLen := len(tcp)
++	if len(payload) > 0 {
++		tcpLen = len(tcp) + len(payload)
++	}
++	var pseudo [40]byte
++	copy(pseudo[0:16], src[:])
++	copy(pseudo[16:32], dst[:])
++	binary.BigEndian.PutUint32(pseudo[32:36], uint32(tcpLen))
++	pseudo[39] = 6
++	return tsCsumFinish(tsCsumAdd(tsCsumAdd(tsCsumAdd(0, pseudo[:]), tcp), payload))
++}
++
++type tsFakeTCPState int
++
++const (
++	tsFTStateInit tsFakeTCPState = iota
++	tsFTStateSynSent
++	tsFTStateSynRcvd
++	tsFTStateEstab
++	tsFTStateClosed
++)
++
++type tsFakeTCPOffer struct {
++	scale int8
++	sack  bool
++	ts    bool
++}
++
++func tsParseFakeTCPOffer(opts []byte) tsFakeTCPOffer {
++	o := tsFakeTCPOffer{scale: -1}
++	for i := 0; i < len(opts); {
++		kind := opts[i]
++		if kind == 0 {
++			break
++		}
++		if kind == 1 {
++			i++
++			continue
++		}
++		if i+1 >= len(opts) || opts[i+1] < 2 || i+int(opts[i+1]) > len(opts) {
++			break
++		}
++		n := int(opts[i+1])
++		switch {
++		case kind == 3 && n == 3:
++			sc := int8(opts[i+2])
++			if sc > 14 {
++				sc = 14
++			}
++			o.scale = sc
++		case kind == 4 && n == 2:
++			o.sack = true
++		case kind == 8 && n == 10:
++			o.ts = true
++		}
++		i += n
++	}
++	return o
++}
++
++// tsFakeTCPEndpoint is the portable userspace state machine for one fake-TCP
++// flow. For IPv4 (isV6=false), packets are full IPv4+TCP frames; for IPv6
++// (isV6=true), packets are pure TCP segments without the IPv6 header.
++type tsFakeTCPEndpoint struct {
++	isV6                  bool
++	localIP, remoteIP     [4]byte
++	localPort, remotePort uint16
++	isServer              bool
++
++	mu         sync.Mutex
++	st         tsFakeTCPState
++	sndSeq     uint32
++	rcvSeq     uint32
++	synSeq     uint32
++	peerSYNSeq uint32
++	hasPeerSYN bool
++
++	peer   tsFakeTCPOffer
++	win    uint32
++	unread uint32
++	tuned  uint32
++	ipID   uint16
++}
++
++func newTSFakeTCPEndpointV4(localIP [4]byte, localPort uint16, remoteIP [4]byte, remotePort uint16, isn uint32, isServer bool) *tsFakeTCPEndpoint {
++	e := &tsFakeTCPEndpoint{
++		isV6:       false,
++		localIP:    localIP,
++		localPort:  localPort,
++		remoteIP:   remoteIP,
++		remotePort: remotePort,
++		isServer:   isServer,
++		synSeq:     isn,
++		sndSeq:     isn,
++		peer:       tsFakeTCPOffer{scale: -1},
++		ipID:       uint16(isn>>16) ^ uint16(isn),
++	}
++	if isServer {
++		e.st = tsFTStateInit
++	}
++	return e
++}
++
++func newTSFakeTCPEndpointV6(localPort, remotePort uint16, isn uint32, isServer bool) *tsFakeTCPEndpoint {
++	e := &tsFakeTCPEndpoint{
++		isV6:       true,
++		localPort:  localPort,
++		remotePort: remotePort,
++		isServer:   isServer,
++		synSeq:     isn,
++		sndSeq:     isn,
++		peer:       tsFakeTCPOffer{scale: -1},
++		ipID:       uint16(isn>>16) ^ uint16(isn),
++	}
++	if isServer {
++		e.st = tsFTStateInit
++	}
++	return e
++}
++
++func (e *tsFakeTCPEndpoint) synOptions() []byte {
++	if !e.isServer {
++		return []byte{2, 4, tsFakeTCPMSS >> 8, tsFakeTCPMSS & 0xFF, 1, 3, 3, tsFakeTCPDialerScale, 1, 1, 4, 2}
++	}
++	o := []byte{2, 4, tsFakeTCPMSS >> 8, tsFakeTCPMSS & 0xFF}
++	if e.peer.sack {
++		o = append(o, 1, 1, 4, 2)
++	}
++	if e.peer.scale >= 0 {
++		o = append(o, 1, 3, 3, tsFakeTCPListenerScale)
++	}
++	return o
++}
++
++func (e *tsFakeTCPEndpoint) scale() uint8 {
++	if e.peer.scale < 0 {
++		return 0
++	}
++	if e.isServer {
++		return tsFakeTCPListenerScale
++	}
++	return tsFakeTCPDialerScale
++}
++
++func (e *tsFakeTCPEndpoint) windowField(flags uint8) uint16 {
++	if flags&tsFakeTCPFlagSYN != 0 {
++		return tsFakeTCPSYNWindow
++	}
++	if e.win == 0 {
++		e.win = tsFakeTCPDialerWindow
++		if e.isServer {
++			e.win = tsFakeTCPListenerWindow
++		}
++	}
++	free := e.win - tsMinU32(e.unread, e.win/4)
++	e.unread = 0
++	if s := e.scale(); s > 0 {
++		return uint16(free >> s)
++	}
++	return uint16(tsMinU32(free, 0xFFFF))
++}
++
++func (e *tsFakeTCPEndpoint) arrived(n uint32) {
++	if e.win == 0 {
++		e.windowField(0)
++	}
++	e.unread += n
++	if e.tuned += n; e.tuned >= e.win/2 {
++		most := uint32(tsFakeTCPDialerMost)
++		if e.isServer {
++			most = tsFakeTCPListenerMost
++		}
++		if e.scale() == 0 {
++			most = 0xFFFF
++		}
++		e.win = tsMinU32(2*e.win, most)
++		e.tuned = 0
++	}
++}
++
++func (e *tsFakeTCPEndpoint) ident(flags uint8) uint16 {
++	if e.isServer && flags&tsFakeTCPFlagSYN != 0 {
++		return 0
++	}
++	e.ipID++
++	return e.ipID
++}
++
++func (e *tsFakeTCPEndpoint) ttl() uint8 {
++	if e.isServer {
++		return tsFakeTCPListenerTTL
++	}
++	return tsFakeTCPDialerTTL
++}
++
++func (e *tsFakeTCPEndpoint) seg(flags uint8, payload []byte) []byte {
++	s := tsFakeTCPSegment{
++		srcIP:   e.localIP,
++		dstIP:   e.remoteIP,
++		srcPort: e.localPort,
++		dstPort: e.remotePort,
++		seq:     e.sndSeq,
++		ack:     e.rcvSeq,
++		flags:   flags,
++		payload: payload,
++		window:  e.windowField(flags),
++		id:      e.ident(flags),
++		ttl:     e.ttl(),
++	}
++	if flags&tsFakeTCPFlagSYN != 0 {
++		s.options = e.synOptions()
++	}
++	if e.isV6 {
++		return tsBuildFakeTCPPacketV6(s)
++	}
++	return tsBuildFakeTCPPacketV4(s)
++}
++
++func (e *tsFakeTCPEndpoint) Open() []byte {
++	if e.isServer {
++		return nil
++	}
++	e.mu.Lock()
++	defer e.mu.Unlock()
++	if e.st == tsFTStateEstab || e.st == tsFTStateClosed {
++		return nil
++	}
++	e.st = tsFTStateSynSent
++	e.sndSeq = e.synSeq
++	return e.seg(tsFakeTCPFlagSYN, nil)
++}
++
++func (e *tsFakeTCPEndpoint) Established() bool {
++	e.mu.Lock()
++	defer e.mu.Unlock()
++	return e.st == tsFTStateEstab
++}
++
++func (e *tsFakeTCPEndpoint) isClosed() bool {
++	e.mu.Lock()
++	defer e.mu.Unlock()
++	return e.st == tsFTStateClosed
++}
++
++func (e *tsFakeTCPEndpoint) shouldResetForSYN(synSeq uint32) bool {
++	e.mu.Lock()
++	defer e.mu.Unlock()
++	if e.st == tsFTStateClosed || e.st == tsFTStateEstab {
++		return true
++	}
++	return e.hasPeerSYN && synSeq != e.peerSYNSeq
++}
++
++func (e *tsFakeTCPEndpoint) Seal(data []byte) []byte {
++	e.mu.Lock()
++	defer e.mu.Unlock()
++	if e.st != tsFTStateEstab || len(data) > tsFakeTCPMaxPayload {
++		return nil
++	}
++	pkt := e.seg(tsFakeTCPFlagPSH|tsFakeTCPFlagACK, data)
++	e.sndSeq += uint32(len(data))
++	return pkt
++}
++
++func (e *tsFakeTCPEndpoint) OnPacket(raw []byte) (send [][]byte, deliver [][]byte) {
++	var (
++		s   tsFakeTCPSegment
++		err error
++	)
++	if e.isV6 {
++		s, err = tsParseFakeTCPPacketV6(raw)
++	} else {
++		s, err = tsParseFakeTCPPacketV4(raw)
++	}
++	if err != nil {
++		return nil, nil
++	}
++	e.mu.Lock()
++	defer e.mu.Unlock()
++
++	if s.flags&tsFakeTCPFlagRST != 0 {
++		return e.onReset(s), nil
++	}
++
++	switch {
++	case e.isServer && (e.st == tsFTStateInit || e.st == tsFTStateSynRcvd) && s.flags&tsFakeTCPFlagSYN != 0:
++		e.peer = tsParseFakeTCPOffer(s.options)
++		e.peerSYNSeq = s.seq
++		e.hasPeerSYN = true
++		e.rcvSeq = s.seq + 1
++		e.sndSeq = e.synSeq
++		e.st = tsFTStateSynRcvd
++		synack := e.seg(tsFakeTCPFlagSYN|tsFakeTCPFlagACK, nil)
++		e.sndSeq++
++		return [][]byte{synack}, nil
++
++	case !e.isServer && e.st == tsFTStateSynSent && s.flags&tsFakeTCPFlagSYN != 0 && s.flags&tsFakeTCPFlagACK != 0:
++		e.peer = tsParseFakeTCPOffer(s.options)
++		e.rcvSeq = s.seq + 1
++		e.sndSeq = e.synSeq + 1
++		e.st = tsFTStateEstab
++		return [][]byte{e.seg(tsFakeTCPFlagACK, nil)}, nil
++	}
++
++	if e.isServer && e.st == tsFTStateSynRcvd && s.flags&tsFakeTCPFlagACK != 0 {
++		e.st = tsFTStateEstab
++	}
++	if e.st != tsFTStateEstab {
++		return nil, nil
++	}
++	if len(s.payload) > 0 {
++		if end := s.seq + uint32(len(s.payload)); int32(end-e.rcvSeq) > 0 {
++			e.rcvSeq = end
++		}
++		e.arrived(uint32(len(s.payload)))
++		cp := make([]byte, len(s.payload))
++		copy(cp, s.payload)
++		deliver = [][]byte{cp}
++	}
++	return nil, deliver
++}
++
++func (e *tsFakeTCPEndpoint) onReset(s tsFakeTCPSegment) [][]byte {
++	switch e.st {
++	case tsFTStateSynSent:
++		if s.flags&tsFakeTCPFlagACK != 0 && s.ack == e.synSeq+1 {
++			e.st = tsFTStateClosed
++		}
++	case tsFTStateSynRcvd:
++		if s.seq == e.rcvSeq {
++			e.st = tsFTStateClosed
++		}
++	case tsFTStateEstab:
++		win := e.win
++		if win == 0 {
++			win = tsFakeTCPSYNWindow
++		}
++		d := s.seq - e.rcvSeq
++		switch {
++		case d == 0:
++			e.st = tsFTStateClosed
++		case d < win:
++			return [][]byte{e.seg(tsFakeTCPFlagACK, nil)}
++		}
++	}
++	return nil
++}
++
++func (e *tsFakeTCPEndpoint) Reset() []byte {
++	e.mu.Lock()
++	defer e.mu.Unlock()
++	return e.seg(tsFakeTCPFlagRST|tsFakeTCPFlagACK, nil)
++}
+diff --git a/transport/hysteria/tsubasa/faketcp_fw.go b/transport/hysteria/tsubasa/faketcp_fw.go
+new file mode 100644
+index 0000000..7a8ff43
+--- /dev/null
++++ b/transport/hysteria/tsubasa/faketcp_fw.go
+@@ -0,0 +1,206 @@
++package tsubasa
++
++import (
++	"errors"
++	"fmt"
++	"hash/fnv"
++	"os"
++	"os/exec"
++	"strings"
++)
++
++const tsFakeTCPRSTComment = "tsubasa-faketcp-rst-drop"
++
++var (
++	tsFWLookPath = defaultTSFWLookPath
++	tsFWExec     = defaultTSFWExec
++)
++
++func defaultTSFWLookPath(name string) (string, error) {
++	if p, err := exec.LookPath(name); err == nil {
++		return p, nil
++	}
++	// Android root modules may run with a minimal PATH.
++	androidPath := "/system/bin/" + name
++	if fi, err := os.Stat(androidPath); err == nil && !fi.IsDir() {
++		return androidPath, nil
++	}
++	return "", exec.ErrNotFound
++}
++
++func defaultTSFWExec(bin string, args ...string) ([]byte, error) {
++	return exec.Command(bin, args...).CombinedOutput()
++}
++
++type tsFakeTCPCleanup struct {
++	bin  string
++	args []string
++}
++
++type tsFakeTCPRSTRule struct {
++	cleanups []tsFakeTCPCleanup
++}
++
++func (r *tsFakeTCPRSTRule) Close() error {
++	if r == nil {
++		return nil
++	}
++	var firstErr error
++	for i := len(r.cleanups) - 1; i >= 0; i-- {
++		c := r.cleanups[i]
++		if _, err := tsFWExec(c.bin, c.args...); err != nil && firstErr == nil {
++			firstErr = err
++		}
++	}
++	r.cleanups = nil
++	return firstErr
++}
++
++func tsIPTablesRSTArgs(op string, r tsPortRange, tagged bool) []string {
++	args := []string{
++		"-w", op, "OUTPUT",
++		"-p", "tcp",
++		"--sport", r.spelt(":"),
++		"--tcp-flags", "RST", "RST",
++	}
++	if tagged {
++		args = append(args, "-m", "comment", "--comment", tsFakeTCPRSTComment)
++	}
++	args = append(args, "-j", "DROP")
++	return args
++}
++
++func tsNftRSTTable(ranges []tsPortRange, isV6 bool) string {
++	fam := "v4"
++	if isV6 {
++		fam = "v6"
++	}
++	parts := make([]string, 0, len(ranges))
++	for _, r := range ranges {
++		parts = append(parts, r.spelt("_"))
++	}
++	joined := strings.Join(parts, "_")
++	name := "tsubasa_faketcp_" + fam + "_" + joined
++	if len(name) > 60 {
++		h := fnv.New64a()
++		_, _ = h.Write([]byte(joined))
++		name = fmt.Sprintf("tsubasa_faketcp_%s_%016x", fam, h.Sum64())
++	}
++	return name
++}
++
++func tsNftSportExpr(ranges []tsPortRange) string {
++	if len(ranges) == 1 && ranges[0].first == ranges[0].last {
++		return ranges[0].spelt("-")
++	}
++	if len(ranges) == 1 {
++		return ranges[0].spelt("-")
++	}
++	parts := make([]string, 0, len(ranges))
++	for _, r := range ranges {
++		parts = append(parts, r.spelt("-"))
++	}
++	return "{ " + strings.Join(parts, ", ") + " }"
++}
++
++// tsAddFakeTCPRSTDrop installs kernel-RST suppression rules for the given local
++// TCP source port ranges using a 3-tier fallback suitable for both standard
++// Linux and Android kernels:
++//  1. ip[6]tables with -m comment tag
++//  2. nft inet table (covers missing iptables OR missing xt_comment module)
++//  3. ip[6]tables without -m comment tag (Android kernels without xt_comment or nft)
++//
++// Pre-existing rules are left untouched on Close.
++func tsAddFakeTCPRSTDrop(ranges []tsPortRange, isV6 bool) (*tsFakeTCPRSTRule, error) {
++	if len(ranges) == 0 {
++		return nil, errors.New("tsubasa faketcp: no ports specified for RST-drop rule")
++	}
++	iptName := "iptables"
++	if isV6 {
++		iptName = "ip6tables"
++	}
++	iptBin, iptErr := tsFWLookPath(iptName)
++
++	var (
++		tier1Err error
++		rule     = &tsFakeTCPRSTRule{}
++	)
++	if iptErr == nil {
++		allOK := true
++		for _, r := range ranges {
++			if _, err := tsFWExec(iptBin, tsIPTablesRSTArgs("-C", r, true)...); err == nil {
++				continue
++			}
++			out, err := tsFWExec(iptBin, tsIPTablesRSTArgs("-I", r, true)...)
++			if err != nil {
++				tier1Err = fmt.Errorf("tsubasa faketcp: %s tagged RST-drop: %v: %s", iptName, err, strings.TrimSpace(string(out)))
++				_ = rule.Close()
++				allOK = false
++				break
++			}
++			rule.cleanups = append(rule.cleanups, tsFakeTCPCleanup{
++				bin:  iptBin,
++				args: tsIPTablesRSTArgs("-D", r, true),
++			})
++		}
++		if allOK {
++			return rule, nil
++		}
++	}
++
++	// Tier 2: nftables fallback.
++	var tier2Err error
++	nftBin, nftErr := tsFWLookPath("nft")
++	if nftErr == nil {
++		tbl := tsNftRSTTable(ranges, isV6)
++		if _, err := tsFWExec(nftBin, "list", "table", "inet", tbl); err == nil {
++			return &tsFakeTCPRSTRule{}, nil
++		}
++		nfProto := "ipv4"
++		if isV6 {
++			nfProto = "ipv6"
++		}
++		cmds := [][]string{
++			{"add", "table", "inet", tbl},
++			{"add", "chain", "inet", tbl, "out", "{ type filter hook output priority 0 ; }"},
++			{"add", "rule", "inet", tbl, "out", "meta", "nfproto", nfProto, "tcp", "sport", tsNftSportExpr(ranges), "tcp", "flags", "&", "rst", "==", "rst", "drop"},
++		}
++		allOK := true
++		for _, args := range cmds {
++			if out, err := tsFWExec(nftBin, args...); err != nil {
++				_, _ = tsFWExec(nftBin, "delete", "table", "inet", tbl)
++				tier2Err = fmt.Errorf("tsubasa faketcp: nft %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
++				allOK = false
++				break
++			}
++		}
++		if allOK {
++			return &tsFakeTCPRSTRule{
++				cleanups: []tsFakeTCPCleanup{{bin: nftBin, args: []string{"delete", "table", "inet", tbl}}},
++			}, nil
++		}
++	}
++
++	// Tier 3: untagged ip[6]tables fallback (e.g. Android without xt_comment and without nft).
++	if iptErr == nil {
++		rule = &tsFakeTCPRSTRule{}
++		for _, r := range ranges {
++			if _, err := tsFWExec(iptBin, tsIPTablesRSTArgs("-C", r, false)...); err == nil {
++				continue
++			}
++			out, err := tsFWExec(iptBin, tsIPTablesRSTArgs("-I", r, false)...)
++			if err != nil {
++				_ = rule.Close()
++				return nil, fmt.Errorf("tsubasa faketcp: failed to install RST-drop rule (%s untagged: %v: %s; tagged: %v; nft: %v)",
++					iptName, err, strings.TrimSpace(string(out)), tier1Err, tier2Err)
++			}
++			rule.cleanups = append(rule.cleanups, tsFakeTCPCleanup{
++				bin:  iptBin,
++				args: tsIPTablesRSTArgs("-D", r, false),
++			})
++		}
++		return rule, nil
++	}
++
++	return nil, fmt.Errorf("tsubasa faketcp: need %s or nft to drop kernel RSTs (nft: %v)", iptName, tier2Err)
++}
+diff --git a/transport/hysteria/tsubasa/faketcp_linux.go b/transport/hysteria/tsubasa/faketcp_linux.go
+new file mode 100644
+index 0000000..0e97bf5
+--- /dev/null
++++ b/transport/hysteria/tsubasa/faketcp_linux.go
+@@ -0,0 +1,1220 @@
++//go:build linux && !386 && !s390x
++
++package tsubasa
++
++import (
++	"crypto/rand"
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"net"
++	"net/netip"
++	"runtime"
++	"strconv"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"syscall"
++	"time"
++	"unsafe"
++)
++
++const (
++	tsFakeTCPDialTimeout  = 3 * time.Second
++	tsFakeTCPMaxPeers     = 4096
++	tsFakeTCPPeerTTL      = 5 * time.Minute
++	tsFakeTCPPeerSweepGap = 30 * time.Second
++	tsFakeTCPRecvBufLen   = 65535
++	tsFakeTCPIPv6Checksum = 16
++)
++
++func tsRandFakeTCPISN() uint32 {
++	var b [4]byte
++	_, _ = rand.Read(b[:])
++	return binary.BigEndian.Uint32(b[:])
++}
++
++func tsApplyFakeTCPSockopts(fd int, iface string, mark int) error {
++	if mark != 0 {
++		if err := syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_MARK, mark); err != nil {
++			return fmt.Errorf("tsubasa faketcp: SO_MARK(%d): %w", mark, err)
++		}
++	}
++	if iface != "" {
++		if err := syscall.SetsockoptString(fd, syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE, iface); err != nil {
++			return fmt.Errorf("tsubasa faketcp: SO_BINDTODEVICE(%s): %w", iface, err)
++		}
++	}
++	return nil
++}
++
++func attachFakeTCPPortFilter(fd int, ranges []tsPortRange, isV6 bool) error {
++	insns := buildFakeTCPBPFFilter(ranges, isV6)
++	prog := make([]syscall.SockFilter, len(insns))
++	for i, ins := range insns {
++		prog[i] = syscall.SockFilter{
++			Code: ins.Code,
++			Jt:   ins.Jt,
++			Jf:   ins.Jf,
++			K:    ins.K,
++		}
++	}
++	fprog := syscall.SockFprog{
++		Len:    uint16(len(prog)),
++		Filter: &prog[0],
++	}
++	_, _, errno := syscall.Syscall6(
++		syscall.SYS_SETSOCKOPT,
++		uintptr(fd),
++		uintptr(syscall.SOL_SOCKET),
++		uintptr(syscall.SO_ATTACH_FILTER),
++		uintptr(unsafe.Pointer(&fprog)),
++		unsafe.Sizeof(fprog),
++		0,
++	)
++	runtime.KeepAlive(prog)
++	runtime.KeepAlive(fprog)
++	if errno != 0 {
++		return fmt.Errorf("tsubasa faketcp: SO_ATTACH_FILTER: %w", errno)
++	}
++	return nil
++}
++
++// FakeTCPWayOut probes the OS-selected local source IP for reaching remote
++// while honoring optional SO_BINDTODEVICE and SO_MARK (required for Android
++// root modules / policy routing).
++func FakeTCPWayOut(remote net.Addr, iface string, mark int) (netip.Addr, bool) {
++	ap, ok := tsAddrToNetip(remote)
++	if !ok || !ap.Addr().IsValid() || ap.Addr().IsLoopback() || ap.Addr().IsUnspecified() {
++		return netip.Addr{}, false
++	}
++	network := "udp4"
++	if ap.Addr().Is6() {
++		network = "udp6"
++	}
++	d := net.Dialer{
++		Control: func(_, _ string, rc syscall.RawConn) error {
++			var ctlErr error
++			if err := rc.Control(func(fd uintptr) {
++				ctlErr = tsApplyFakeTCPSockopts(int(fd), iface, mark)
++			}); err != nil {
++				return err
++			}
++			return ctlErr
++		},
++	}
++	c, err := d.Dial(network, net.JoinHostPort(ap.Addr().String(), strconv.Itoa(int(ap.Port()))))
++	if err != nil {
++		return netip.Addr{}, false
++	}
++	la, _ := c.LocalAddr().(*net.UDPAddr)
++	_ = c.Close()
++	if la == nil || la.IP == nil {
++		return netip.Addr{}, false
++	}
++	ip, ok := netip.AddrFromSlice(la.IP)
++	if !ok {
++		return netip.Addr{}, false
++	}
++	return ip.Unmap(), true
++}
++
++func tsFakeTCPPickLocalIP(remote net.Addr, iface string, mark int) (netip.Addr, error) {
++	ap, ok := tsAddrToNetip(remote)
++	if !ok {
++		return netip.Addr{}, fmt.Errorf("tsubasa faketcp: invalid remote address %v", remote)
++	}
++	if ap.Addr().IsLoopback() {
++		if ap.Addr().Is4() {
++			return netip.AddrFrom4([4]byte{127, 0, 0, 1}), nil
++		}
++		return netip.IPv6Loopback(), nil
++	}
++	if ip, ok := FakeTCPWayOut(remote, iface, mark); ok && ip.IsValid() {
++		return ip, nil
++	}
++	if ip, ok := tsDefaultWayOut(remote); ok && ip.IsValid() {
++		return ip, nil
++	}
++	return netip.Addr{}, fmt.Errorf("tsubasa faketcp: cannot determine local IP for %v", remote)
++}
++
++type tsFakeTCPRawItem struct {
++	data []byte
++	peer netip.AddrPort
++}
++
++type tsFakeTCPRawSock struct {
++	fd       int
++	isV6     bool
++	ranges   []tsPortRange
++	rstRule  *tsFakeTCPRSTRule
++	closed   chan struct{}
++	closeMu  sync.RWMutex
++	once     sync.Once
++	onPacket func(src netip.AddrPort, dstIP4 [4]byte, seg tsFakeTCPSegment, raw []byte)
++}
++
++func openTSFakeTCPRawSock(
++	isV6 bool,
++	bindIP6 [16]byte,
++	filterIP6 bool,
++	ranges []tsPortRange,
++	iface string,
++	mark int,
++	bufTarget int,
++	onPacket func(src netip.AddrPort, dstIP4 [4]byte, seg tsFakeTCPSegment, raw []byte),
++) (*tsFakeTCPRawSock, error) {
++	family := syscall.AF_INET
++	if isV6 {
++		family = syscall.AF_INET6
++	}
++	fd, err := syscall.Socket(family, syscall.SOCK_RAW, syscall.IPPROTO_TCP)
++	if err != nil {
++		return nil, fmt.Errorf("tsubasa faketcp: raw socket (need CAP_NET_RAW/root): %w", err)
++	}
++	if isV6 {
++		// Do NOT set IPV6_HDRINCL: kernel fills the IPv6 header, picks the routed
++		// source IPv6 address, and computes/verifies the TCP checksum at offset 16.
++		if err := syscall.SetsockoptInt(fd, syscall.IPPROTO_IPV6, syscall.IPV6_CHECKSUM, tsFakeTCPIPv6Checksum); err != nil {
++			_ = syscall.Close(fd)
++			return nil, fmt.Errorf("tsubasa faketcp: IPV6_CHECKSUM: %w", err)
++		}
++		if filterIP6 {
++			if err := syscall.Bind(fd, &syscall.SockaddrInet6{Addr: bindIP6}); err != nil {
++				_ = syscall.Close(fd)
++				return nil, fmt.Errorf("tsubasa faketcp: bind ipv6: %w", err)
++			}
++		}
++	} else {
++		if err := syscall.SetsockoptInt(fd, syscall.IPPROTO_IP, syscall.IP_HDRINCL, 1); err != nil {
++			_ = syscall.Close(fd)
++			return nil, fmt.Errorf("tsubasa faketcp: IP_HDRINCL: %w", err)
++		}
++	}
++	if err := tsApplyFakeTCPSockopts(fd, iface, mark); err != nil {
++		_ = syscall.Close(fd)
++		return nil, err
++	}
++	if bufTarget > 0 {
++		tsGrowSocketBuffer(func(n int) error {
++			return syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, n)
++		}, bufTarget)
++		tsGrowSocketBuffer(func(n int) error {
++			return syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF, n)
++		}, bufTarget)
++	}
++	if err := attachFakeTCPPortFilter(fd, ranges, isV6); err != nil {
++		_ = syscall.Close(fd)
++		return nil, err
++	}
++	rstRule, err := tsAddFakeTCPRSTDrop(ranges, isV6)
++	if err != nil {
++		_ = syscall.Close(fd)
++		return nil, err
++	}
++	return &tsFakeTCPRawSock{
++		fd:       fd,
++		isV6:     isV6,
++		ranges:   ranges,
++		rstRule:  rstRule,
++		closed:   make(chan struct{}),
++		onPacket: onPacket,
++	}, nil
++}
++
++func (s *tsFakeTCPRawSock) start() { go s.readLoop() }
++
++func (s *tsFakeTCPRawSock) hasPort(p uint16) bool {
++	for _, r := range s.ranges {
++		if r.has(p) {
++			return true
++		}
++	}
++	return false
++}
++
++func (s *tsFakeTCPRawSock) readLoop() {
++	defer func() {
++		s.close()
++		s.closeMu.Lock()
++		_ = syscall.Close(s.fd)
++		s.closeMu.Unlock()
++	}()
++	buf := make([]byte, tsFakeTCPRecvBufLen)
++	for {
++		n, sa, err := syscall.Recvfrom(s.fd, buf, 0)
++		select {
++		case <-s.closed:
++			return
++		default:
++		}
++		if err != nil {
++			if err == syscall.EINTR {
++				continue
++			}
++			return
++		}
++		raw := buf[:n]
++		if s.isV6 {
++			seg, err := tsParseFakeTCPPacketV6(raw)
++			if err != nil || !s.hasPort(seg.dstPort) {
++				continue
++			}
++			sa6, ok := sa.(*syscall.SockaddrInet6)
++			if !ok {
++				continue
++			}
++			srcIP := netip.AddrFrom16(sa6.Addr).Unmap()
++			src := netip.AddrPortFrom(srcIP, seg.srcPort)
++			cp := make([]byte, len(raw))
++			copy(cp, raw)
++			s.onPacket(src, [4]byte{}, seg, cp)
++		} else {
++			seg, err := tsParseFakeTCPPacketV4(raw)
++			if err != nil || !s.hasPort(seg.dstPort) {
++				continue
++			}
++			src := netip.AddrPortFrom(netip.AddrFrom4(seg.srcIP), seg.srcPort)
++			cp := make([]byte, len(raw))
++			copy(cp, raw)
++			s.onPacket(src, seg.dstIP, seg, cp)
++		}
++	}
++}
++
++func (s *tsFakeTCPRawSock) sendV4(pkt []byte, dstIP [4]byte) error {
++	s.closeMu.RLock()
++	defer s.closeMu.RUnlock()
++	select {
++	case <-s.closed:
++		return net.ErrClosed
++	default:
++	}
++	return syscall.Sendto(s.fd, pkt, 0, &syscall.SockaddrInet4{Addr: dstIP})
++}
++
++func (s *tsFakeTCPRawSock) sendV6(pkt []byte, dstIP [16]byte) error {
++	s.closeMu.RLock()
++	defer s.closeMu.RUnlock()
++	select {
++	case <-s.closed:
++		return net.ErrClosed
++	default:
++	}
++	// Port MUST be 0 on Linux AF_INET6 SOCK_RAW sendto, otherwise EINVAL.
++	return syscall.Sendto(s.fd, pkt, 0, &syscall.SockaddrInet6{Addr: dstIP, Port: 0})
++}
++
++func (s *tsFakeTCPRawSock) close() {
++	s.once.Do(func() {
++		close(s.closed)
++		if s.rstRule != nil {
++			_ = s.rstRule.Close()
++		}
++		_ = syscall.Shutdown(s.fd, syscall.SHUT_RDWR)
++	})
++}
++
++// --- Client fixed-port-range pool ---
++
++type tsFakeTCPClientPool struct {
++	isV6    bool
++	localIP netip.Addr // used for IPv4 header srcIP and LocalAddr()
++	portRng tsPortRange
++	s       *tsFakeTCPRawSock
++
++	mu        sync.Mutex
++	closed    bool
++	byPort    map[uint16]*tsFakeTCPClientConn
++	nextPort  uint16
++	closeOnce sync.Once
++}
++
++func newTSFakeTCPClientPool(remoteAddr net.Addr, portRangeStr, iface string, mark int) (*tsFakeTCPClientPool, error) {
++	ap, ok := tsAddrToNetip(remoteAddr)
++	if !ok {
++		return nil, fmt.Errorf("tsubasa faketcp: invalid server address %v", remoteAddr)
++	}
++	pr, err := tsParseFakeTCPPortRange(portRangeStr)
++	if err != nil {
++		return nil, err
++	}
++	isV6 := ap.Addr().Is6()
++	var localIP netip.Addr
++	if isV6 {
++		if ip, err := tsFakeTCPPickLocalIP(remoteAddr, iface, mark); err == nil {
++			localIP = ip
++		} else {
++			localIP = netip.IPv6Unspecified()
++		}
++	} else {
++		ip, err := tsFakeTCPPickLocalIP(remoteAddr, iface, mark)
++		if err != nil {
++			return nil, err
++		}
++		if !ip.Is4() {
++			return nil, fmt.Errorf("tsubasa faketcp: expected IPv4 local IP for %v, got %v", remoteAddr, ip)
++		}
++		localIP = ip
++	}
++	span := uint32(int(pr.last) - int(pr.first) + 1)
++	pool := &tsFakeTCPClientPool{
++		isV6:     isV6,
++		localIP:  localIP,
++		portRng:  pr,
++		byPort:   make(map[uint16]*tsFakeTCPClientConn),
++		nextPort: pr.first + uint16(tsRandFakeTCPISN()%span),
++	}
++	s, err := openTSFakeTCPRawSock(isV6, [16]byte{}, false, []tsPortRange{pr}, iface, mark, tsClientSocketBuffer, pool.onPacket)
++	if err != nil {
++		return nil, err
++	}
++	pool.s = s
++	s.start()
++	return pool, nil
++}
++
++func (p *tsFakeTCPClientPool) onPacket(src netip.AddrPort, _ [4]byte, seg tsFakeTCPSegment, raw []byte) {
++	p.mu.Lock()
++	c := p.byPort[seg.dstPort]
++	p.mu.Unlock()
++	if c == nil || src != c.peer {
++		return
++	}
++	send, deliver := c.ep.OnPacket(raw)
++	for _, pkt := range send {
++		_ = p.sendTo(pkt, c.peer)
++	}
++	if c.ep.isClosed() {
++		go c.closeNoRST()
++		return
++	}
++	for _, d := range deliver {
++		select {
++		case c.recvCh <- tsFakeTCPRawItem{data: d, peer: c.peer}:
++		case <-c.closed:
++			return
++		default:
++		}
++	}
++}
++
++func (p *tsFakeTCPClientPool) sendTo(pkt []byte, peer netip.AddrPort) error {
++	if p.isV6 {
++		return p.s.sendV6(pkt, peer.Addr().As16())
++	}
++	return p.s.sendV4(pkt, peer.Addr().As4())
++}
++
++func (p *tsFakeTCPClientPool) releasePort(port uint16, c *tsFakeTCPClientConn) {
++	p.mu.Lock()
++	if p.byPort[port] == c {
++		delete(p.byPort, port)
++	}
++	p.mu.Unlock()
++}
++
++func (p *tsFakeTCPClientPool) DialPathTo(target net.Addr) (net.PacketConn, error) {
++	ap, ok := tsAddrToNetip(target)
++	if !ok {
++		return nil, fmt.Errorf("tsubasa faketcp: invalid target address %v", target)
++	}
++	if ap.Addr().Is6() != p.isV6 {
++		return nil, fmt.Errorf("tsubasa faketcp: address family mismatch for %v", target)
++	}
++	isn := tsRandFakeTCPISN()
++	p.mu.Lock()
++	if p.closed {
++		p.mu.Unlock()
++		return nil, net.ErrClosed
++	}
++	total := int(p.portRng.last) - int(p.portRng.first) + 1
++	var (
++		localPort uint16
++		found     bool
++	)
++	for i := 0; i < total; i++ {
++		port := p.nextPort
++		if p.nextPort >= p.portRng.last {
++			p.nextPort = p.portRng.first
++		} else {
++			p.nextPort++
++		}
++		if _, busy := p.byPort[port]; !busy {
++			localPort = port
++			found = true
++			break
++		}
++	}
++	if !found {
++		p.mu.Unlock()
++		return nil, fmt.Errorf("tsubasa faketcp: client port range %s exhausted", p.portRng.spelt("-"))
++	}
++	var ep *tsFakeTCPEndpoint
++	if p.isV6 {
++		ep = newTSFakeTCPEndpointV6(localPort, ap.Port(), isn, false)
++	} else {
++		ep = newTSFakeTCPEndpointV4(p.localIP.As4(), localPort, ap.Addr().As4(), ap.Port(), isn, false)
++	}
++	c := &tsFakeTCPClientConn{
++		pool:      p,
++		ep:        ep,
++		localPort: localPort,
++		peer:      ap,
++		peerAddr:  net.UDPAddrFromAddrPort(ap),
++		recvCh:    make(chan tsFakeTCPRawItem, 256),
++		readDL:    newTsDeadlineState(),
++		closed:    make(chan struct{}),
++	}
++	p.byPort[localPort] = c
++	p.mu.Unlock()
++
++	deadline := time.Now().Add(tsFakeTCPDialTimeout)
++	for time.Now().Before(deadline) {
++		select {
++		case <-p.s.closed:
++			c.closeNoRST()
++			return nil, net.ErrClosed
++		default:
++		}
++		if ep.isClosed() {
++			c.closeNoRST()
++			return nil, net.ErrClosed
++		}
++		if syn := ep.Open(); syn != nil {
++			_ = p.sendTo(syn, ap)
++		}
++		if tsWaitFor(func() bool {
++			select {
++			case <-p.s.closed:
++				return true
++			default:
++			}
++			return ep.Established() || ep.isClosed()
++		}, 300*time.Millisecond) {
++			if ep.Established() {
++				return c, nil
++			}
++			c.closeNoRST()
++			return nil, net.ErrClosed
++		}
++	}
++	_ = c.Close()
++	return nil, fmt.Errorf("tsubasa faketcp: handshake to %v timed out", ap)
++}
++
++func (p *tsFakeTCPClientPool) Close() error {
++	p.closeOnce.Do(func() {
++		p.mu.Lock()
++		p.closed = true
++		conns := make([]*tsFakeTCPClientConn, 0, len(p.byPort))
++		for _, c := range p.byPort {
++			conns = append(conns, c)
++		}
++		p.mu.Unlock()
++		for _, c := range conns {
++			_ = c.Close()
++		}
++		p.s.close()
++	})
++	return nil
++}
++
++type tsFakeTCPClientConn struct {
++	pool      *tsFakeTCPClientPool
++	ep        *tsFakeTCPEndpoint
++	localPort uint16
++	peer      netip.AddrPort
++	peerAddr  *net.UDPAddr
++	recvCh    chan tsFakeTCPRawItem
++	readDL    *tsDeadlineState
++	closed    chan struct{}
++	closeOnce sync.Once
++}
++
++func (c *tsFakeTCPClientConn) ReadFrom(b []byte) (int, net.Addr, error) {
++	for {
++		dl, notify := c.readDL.load()
++		var (
++			t     *time.Timer
++			timer <-chan time.Time
++		)
++		if !dl.IsZero() {
++			wait := time.Until(dl)
++			if wait <= 0 {
++				return 0, nil, tsTimeoutErr{}
++			}
++			t = time.NewTimer(wait)
++			timer = t.C
++		}
++		select {
++		case it := <-c.recvCh:
++			if t != nil {
++				t.Stop()
++			}
++			return copy(b, it.data), c.peerAddr, nil
++		case <-notify:
++			if t != nil {
++				t.Stop()
++			}
++			continue
++		case <-timer:
++			return 0, nil, tsTimeoutErr{}
++		case <-c.closed:
++			if t != nil {
++				t.Stop()
++			}
++			return 0, nil, net.ErrClosed
++		case <-c.pool.s.closed:
++			if t != nil {
++				t.Stop()
++			}
++			return 0, nil, net.ErrClosed
++		}
++	}
++}
++
++func (c *tsFakeTCPClientConn) WriteTo(b []byte, addr net.Addr) (int, error) {
++	select {
++	case <-c.closed:
++		return 0, net.ErrClosed
++	case <-c.pool.s.closed:
++		return 0, net.ErrClosed
++	default:
++	}
++	if len(b) > tsFakeTCPMaxPayload {
++		return 0, fmt.Errorf("tsubasa faketcp: datagram %d exceeds max payload %d", len(b), tsFakeTCPMaxPayload)
++	}
++	pkt := c.ep.Seal(b)
++	if pkt == nil {
++		if c.ep.isClosed() {
++			return 0, net.ErrClosed
++		}
++		return 0, errors.New("tsubasa faketcp: not established")
++	}
++	dst := c.peer
++	if addr != nil {
++		if ap, ok := tsAddrToNetip(addr); ok && ap == c.peer {
++			dst = ap
++		}
++	}
++	if err := c.pool.sendTo(pkt, dst); err != nil {
++		return 0, err
++	}
++	return len(b), nil
++}
++
++func (c *tsFakeTCPClientConn) closeNoRST() {
++	c.closeOnce.Do(func() {
++		close(c.closed)
++		c.pool.releasePort(c.localPort, c)
++	})
++}
++
++func (c *tsFakeTCPClientConn) Close() error {
++	c.closeOnce.Do(func() {
++		if rst := c.ep.Reset(); rst != nil {
++			_ = c.pool.sendTo(rst, c.peer)
++		}
++		close(c.closed)
++		c.pool.releasePort(c.localPort, c)
++	})
++	return nil
++}
++
++func (c *tsFakeTCPClientConn) LocalAddr() net.Addr {
++	return &net.UDPAddr{IP: c.pool.localIP.AsSlice(), Port: int(c.localPort)}
++}
++
++func (c *tsFakeTCPClientConn) SetDeadline(t time.Time) error {
++	c.readDL.set(t)
++	return nil
++}
++
++func (c *tsFakeTCPClientConn) SetReadDeadline(t time.Time) error {
++	c.readDL.set(t)
++	return nil
++}
++
++func (c *tsFakeTCPClientConn) SetWriteDeadline(time.Time) error { return nil }
++
++func tsWaitFor(cond func() bool, d time.Duration) bool {
++	deadline := time.Now().Add(d)
++	for time.Now().Before(deadline) {
++		if cond() {
++			return true
++		}
++		time.Sleep(5 * time.Millisecond)
++	}
++	return cond()
++}
++
++// DialClientPacketConnTsubasaFakeTCP opens a FakeTCP client pool covering
++// opts.FakeTCPPorts (default 40000-40063), dials paths fake-TCP connections
++// to remoteAddr, and returns a wrapped tsubasa net.PacketConn.
++func DialClientPacketConnTsubasaFakeTCP(remoteAddr net.Addr, paths int, opts TsubasaOptions) (net.PacketConn, error) {
++	if paths < 1 {
++		paths = 1
++	}
++	if paths > tsMaxPaths {
++		paths = tsMaxPaths
++	}
++	opts.FakeTCP = true
++	if _, err := tsParseFakeTCPPortRange(opts.FakeTCPPorts); err != nil {
++		return nil, err
++	}
++	pool, err := newTSFakeTCPClientPool(remoteAddr, opts.FakeTCPPorts, opts.FakeTCPInterface, opts.FakeTCPMark)
++	if err != nil {
++		return nil, err
++	}
++	conns := make([]net.PacketConn, 0, paths)
++	for i := 0; i < paths; i++ {
++		c, err := pool.DialPathTo(remoteAddr)
++		if err != nil {
++			for _, opened := range conns {
++				_ = opened.Close()
++			}
++			_ = pool.Close()
++			return nil, err
++		}
++		conns = append(conns, c)
++	}
++	opts.DialPath = nil
++	opts.DialPathTo = pool.DialPathTo
++	opts.OnClose = pool.Close
++	if opts.WayOut == nil {
++		iface := opts.FakeTCPInterface
++		mark := opts.FakeTCPMark
++		opts.WayOut = func(r net.Addr) (netip.Addr, bool) {
++			return FakeTCPWayOut(r, iface, mark)
++		}
++	}
++	wrapped, err := WrapClientPacketConnTsubasa(conns, remoteAddr, opts)
++	if err != nil {
++		for _, opened := range conns {
++			_ = opened.Close()
++		}
++		_ = pool.Close()
++		return nil, err
++	}
++	return wrapped, nil
++}
++
++// --- Server FakeTCP listener (single-stack and dual-stack) ---
++
++type tsFakeTCPTrackedPeer struct {
++	ep       *tsFakeTCPEndpoint
++	lastSeen time.Time
++}
++
++type tsFakeTCPListener struct {
++	isV6      bool
++	filterIP4 bool
++	bindIP4   [4]byte
++	filterIP6 bool
++	bindIP6   [16]byte
++	firstPort uint16
++	s         *tsFakeTCPRawSock
++	recvCh    chan tsFakeTCPRawItem
++	readDL    *tsDeadlineState
++	mu        sync.Mutex
++	peers     map[netip.AddrPort]*tsFakeTCPTrackedPeer
++	nextISN   uint32
++	lastSweep time.Time
++	closeOnce sync.Once
++}
++
++func newTSFakeTCPListener(isV6 bool, bindIP netip.Addr, ports []uint16) (*tsFakeTCPListener, error) {
++	ranges := tsCoalescePortRanges(ports)
++	if len(ranges) == 0 {
++		return nil, errors.New("tsubasa faketcp: server requires at least one port")
++	}
++	l := &tsFakeTCPListener{
++		isV6:      isV6,
++		firstPort: ports[0],
++		recvCh:    make(chan tsFakeTCPRawItem, 4096),
++		readDL:    newTsDeadlineState(),
++		peers:     make(map[netip.AddrPort]*tsFakeTCPTrackedPeer),
++		nextISN:   tsRandFakeTCPISN(),
++	}
++	if !isV6 && bindIP.IsValid() && bindIP.Is4() && !bindIP.IsUnspecified() {
++		l.filterIP4 = true
++		l.bindIP4 = bindIP.As4()
++	}
++	if isV6 && bindIP.IsValid() && bindIP.Is6() && !bindIP.IsUnspecified() {
++		l.filterIP6 = true
++		l.bindIP6 = bindIP.As16()
++	}
++	s, err := openTSFakeTCPRawSock(isV6, l.bindIP6, l.filterIP6, ranges, "", 0, tsServerSocketBuffer, l.onPacket)
++	if err != nil {
++		return nil, err
++	}
++	l.s = s
++	s.start()
++	return l, nil
++}
++
++func (l *tsFakeTCPListener) onPacket(src netip.AddrPort, dstIP4 [4]byte, seg tsFakeTCPSegment, raw []byte) {
++	if !l.isV6 && l.filterIP4 && dstIP4 != l.bindIP4 {
++		return
++	}
++	now := time.Now()
++	l.mu.Lock()
++	tp := l.peers[src]
++	isPureSYN := seg.flags&tsFakeTCPFlagSYN != 0 && seg.flags&tsFakeTCPFlagACK == 0
++	if tp == nil || (isPureSYN && tp.ep.shouldResetForSYN(seg.seq)) {
++		if seg.flags&tsFakeTCPFlagSYN == 0 {
++			l.mu.Unlock()
++			return
++		}
++		if tp == nil {
++			if now.Sub(l.lastSweep) > tsFakeTCPPeerSweepGap {
++				l.sweepLocked(now)
++				l.lastSweep = now
++			}
++			if len(l.peers) >= tsFakeTCPMaxPeers {
++				l.mu.Unlock()
++				return
++			}
++		}
++		l.nextISN += 0x01000000
++		var ep *tsFakeTCPEndpoint
++		if l.isV6 {
++			ep = newTSFakeTCPEndpointV6(seg.dstPort, src.Port(), l.nextISN, true)
++		} else {
++			ep = newTSFakeTCPEndpointV4(dstIP4, seg.dstPort, src.Addr().As4(), src.Port(), l.nextISN, true)
++		}
++		tp = &tsFakeTCPTrackedPeer{ep: ep, lastSeen: now}
++		l.peers[src] = tp
++	}
++	tp.lastSeen = now
++	ep := tp.ep
++	l.mu.Unlock()
++
++	send, deliver := ep.OnPacket(raw)
++	for _, pkt := range send {
++		if l.isV6 {
++			_ = l.s.sendV6(pkt, src.Addr().As16())
++		} else {
++			_ = l.s.sendV4(pkt, src.Addr().As4())
++		}
++	}
++	for _, d := range deliver {
++		select {
++		case l.recvCh <- tsFakeTCPRawItem{data: d, peer: src}:
++		case <-l.s.closed:
++			return
++		default:
++		}
++	}
++}
++
++func (l *tsFakeTCPListener) sweepLocked(now time.Time) {
++	for k, tp := range l.peers {
++		if now.Sub(tp.lastSeen) > tsFakeTCPPeerTTL {
++			delete(l.peers, k)
++		}
++	}
++}
++
++func (l *tsFakeTCPListener) ReadFrom(b []byte) (int, net.Addr, error) {
++	for {
++		dl, notify := l.readDL.load()
++		var (
++			t     *time.Timer
++			timer <-chan time.Time
++		)
++		if !dl.IsZero() {
++			wait := time.Until(dl)
++			if wait <= 0 {
++				return 0, nil, tsTimeoutErr{}
++			}
++			t = time.NewTimer(wait)
++			timer = t.C
++		}
++		select {
++		case it := <-l.recvCh:
++			if t != nil {
++				t.Stop()
++			}
++			return copy(b, it.data), net.UDPAddrFromAddrPort(it.peer), nil
++		case <-notify:
++			if t != nil {
++				t.Stop()
++			}
++			continue
++		case <-timer:
++			return 0, nil, tsTimeoutErr{}
++		case <-l.s.closed:
++			if t != nil {
++				t.Stop()
++			}
++			return 0, nil, net.ErrClosed
++		}
++	}
++}
++
++func (l *tsFakeTCPListener) WriteTo(b []byte, addr net.Addr) (int, error) {
++	if len(b) > tsFakeTCPMaxPayload {
++		return 0, fmt.Errorf("tsubasa faketcp: datagram %d exceeds max payload %d", len(b), tsFakeTCPMaxPayload)
++	}
++	ap, ok := tsAddrToNetip(addr)
++	if !ok {
++		return 0, fmt.Errorf("tsubasa faketcp: invalid peer address %v", addr)
++	}
++	l.mu.Lock()
++	tp := l.peers[ap]
++	l.mu.Unlock()
++	if tp == nil {
++		return 0, errors.New("tsubasa faketcp: unknown peer")
++	}
++	pkt := tp.ep.Seal(b)
++	if pkt == nil {
++		return 0, errors.New("tsubasa faketcp: peer not established")
++	}
++	var err error
++	if l.isV6 {
++		err = l.s.sendV6(pkt, ap.Addr().As16())
++	} else {
++		err = l.s.sendV4(pkt, ap.Addr().As4())
++	}
++	if err != nil {
++		return 0, err
++	}
++	return len(b), nil
++}
++
++func (l *tsFakeTCPListener) Close() error {
++	l.closeOnce.Do(func() { l.s.close() })
++	return nil
++}
++
++func (l *tsFakeTCPListener) LocalAddr() net.Addr {
++	if l.isV6 {
++		return &net.UDPAddr{IP: net.IPv6unspecified, Port: int(l.firstPort)}
++	}
++	return &net.UDPAddr{IP: net.IPv4zero, Port: int(l.firstPort)}
++}
++
++func (l *tsFakeTCPListener) SetDeadline(t time.Time) error {
++	l.readDL.set(t)
++	return nil
++}
++
++func (l *tsFakeTCPListener) SetReadDeadline(t time.Time) error {
++	l.readDL.set(t)
++	return nil
++}
++
++func (l *tsFakeTCPListener) SetWriteDeadline(time.Time) error { return nil }
++
++type tsFakeTCPDualListener struct {
++	v4        *tsFakeTCPListener
++	v6        *tsFakeTCPListener
++	recvCh    chan tsFakeTCPRawItem
++	readDL    *tsDeadlineState
++	closeCh   chan struct{}
++	closeOnce sync.Once
++	alive     atomic.Int32
++}
++
++func newTSFakeTCPDualListener(v4, v6 *tsFakeTCPListener) *tsFakeTCPDualListener {
++	d := &tsFakeTCPDualListener{
++		v4:      v4,
++		v6:      v6,
++		recvCh:  make(chan tsFakeTCPRawItem, 4096),
++		readDL:  newTsDeadlineState(),
++		closeCh: make(chan struct{}),
++	}
++	if v4 != nil {
++		d.alive.Add(1)
++		go d.pump(v4)
++	}
++	if v6 != nil {
++		d.alive.Add(1)
++		go d.pump(v6)
++	}
++	return d
++}
++
++func (d *tsFakeTCPDualListener) pump(l *tsFakeTCPListener) {
++	defer func() {
++		if d.alive.Add(-1) == 0 {
++			_ = d.Close()
++		}
++	}()
++	for {
++		select {
++		case it := <-l.recvCh:
++			select {
++			case d.recvCh <- it:
++			case <-d.closeCh:
++				return
++			default:
++			}
++		case <-l.s.closed:
++			return
++		case <-d.closeCh:
++			return
++		}
++	}
++}
++
++func (d *tsFakeTCPDualListener) ReadFrom(b []byte) (int, net.Addr, error) {
++	for {
++		dl, notify := d.readDL.load()
++		var (
++			t     *time.Timer
++			timer <-chan time.Time
++		)
++		if !dl.IsZero() {
++			wait := time.Until(dl)
++			if wait <= 0 {
++				return 0, nil, tsTimeoutErr{}
++			}
++			t = time.NewTimer(wait)
++			timer = t.C
++		}
++		select {
++		case it := <-d.recvCh:
++			if t != nil {
++				t.Stop()
++			}
++			return copy(b, it.data), net.UDPAddrFromAddrPort(it.peer), nil
++		case <-notify:
++			if t != nil {
++				t.Stop()
++			}
++			continue
++		case <-timer:
++			return 0, nil, tsTimeoutErr{}
++		case <-d.closeCh:
++			if t != nil {
++				t.Stop()
++			}
++			return 0, nil, net.ErrClosed
++		}
++	}
++}
++
++func (d *tsFakeTCPDualListener) WriteTo(b []byte, addr net.Addr) (int, error) {
++	ap, ok := tsAddrToNetip(addr)
++	if !ok {
++		return 0, fmt.Errorf("tsubasa faketcp: invalid peer address %v", addr)
++	}
++	if ap.Addr().Is6() {
++		if d.v6 == nil {
++			return 0, errors.New("tsubasa faketcp: IPv6 listener is disabled")
++		}
++		return d.v6.WriteTo(b, addr)
++	}
++	if d.v4 == nil {
++		return 0, errors.New("tsubasa faketcp: IPv4 listener is disabled")
++	}
++	return d.v4.WriteTo(b, addr)
++}
++
++func (d *tsFakeTCPDualListener) Close() error {
++	d.closeOnce.Do(func() {
++		close(d.closeCh)
++		if d.v4 != nil {
++			_ = d.v4.Close()
++		}
++		if d.v6 != nil {
++			_ = d.v6.Close()
++		}
++	})
++	return nil
++}
++
++func (d *tsFakeTCPDualListener) LocalAddr() net.Addr {
++	if d.v4 != nil {
++		return d.v4.LocalAddr()
++	}
++	return d.v6.LocalAddr()
++}
++
++func (d *tsFakeTCPDualListener) SetDeadline(t time.Time) error {
++	d.readDL.set(t)
++	return nil
++}
++
++func (d *tsFakeTCPDualListener) SetReadDeadline(t time.Time) error {
++	d.readDL.set(t)
++	return nil
++}
++
++func (d *tsFakeTCPDualListener) SetWriteDeadline(time.Time) error { return nil }
++
++func tsIsV6UnsupportedErr(err error) bool {
++	return errors.Is(err, syscall.EAFNOSUPPORT) || errors.Is(err, syscall.EPROTONOSUPPORT)
++}
++
++func IsFakeTCPPacketConn(conn net.PacketConn) bool {
++	switch conn.(type) {
++	case *tsFakeTCPListener, *tsFakeTCPDualListener:
++		return true
++	default:
++		return false
++	}
++}
++
++// ListenFakeTCPServer opens a FakeTCP server listener on listenAddr and any
++// additional ports in portsStr. Wildcard addresses open dual-stack IPv4+IPv6
++// (falling back to IPv4-only if IPv6 is unavailable on the host kernel).
++func ListenFakeTCPServer(listenAddr *net.UDPAddr, portsStr string) (net.PacketConn, error) {
++	var base []uint16
++	var bindIP netip.Addr
++	if listenAddr != nil {
++		if listenAddr.Port > 0 && listenAddr.Port <= 65535 {
++			base = append(base, uint16(listenAddr.Port))
++		}
++		if len(listenAddr.IP) > 0 {
++			if ip, ok := netip.AddrFromSlice(listenAddr.IP); ok {
++				bindIP = ip.Unmap()
++			}
++		}
++	}
++	ports, err := tsMergeFakeTCPServerPorts(base, portsStr)
++	if err != nil {
++		return nil, err
++	}
++	wantV4, wantV6 := false, false
++	if !bindIP.IsValid() || (bindIP.Is6() && bindIP.IsUnspecified()) {
++		wantV4, wantV6 = true, true
++	} else if bindIP.Is4() {
++		wantV4 = true
++	} else {
++		wantV6 = true
++	}
++	var v4, v6 *tsFakeTCPListener
++	var v4Err, v6Err error
++	if wantV4 {
++		v4, v4Err = newTSFakeTCPListener(false, bindIP, ports)
++	}
++	if wantV6 {
++		v6, v6Err = newTSFakeTCPListener(true, bindIP, ports)
++	}
++	if wantV4 && wantV6 {
++		if v4Err != nil && v6Err != nil {
++			return nil, fmt.Errorf("tsubasa faketcp: v4: %v; v6: %v", v4Err, v6Err)
++		}
++		if v4Err == nil && v6Err != nil && !tsIsV6UnsupportedErr(v6Err) {
++			_ = v4.Close()
++			return nil, v6Err
++		}
++		if v4Err != nil && v6Err == nil {
++			return v6, nil
++		}
++		if v6 == nil {
++			return v4, nil
++		}
++		return newTSFakeTCPDualListener(v4, v6), nil
++	}
++	if wantV4 {
++		if v4Err != nil {
++			return nil, v4Err
++		}
++		return v4, nil
++	}
++	if v6Err != nil {
++		return nil, v6Err
++	}
++	return v6, nil
++}
++
++// ListenFakeTCPServerMulti parses comma-separated listen addresses (as used by
++// mihomo's Hysteria2 inbound) and merges their ports with portsStr into a
++// single FakeTCP server listener.
++func ListenFakeTCPServerMulti(addrs []string, portsStr string) (net.PacketConn, error) {
++	var (
++		base   []uint16
++		wantV4 bool
++		wantV6 bool
++		bindV4 netip.Addr
++		bindV6 netip.Addr
++	)
++	for _, raw := range addrs {
++		raw = strings.TrimSpace(raw)
++		if raw == "" {
++			continue
++		}
++		host, portStr, err := net.SplitHostPort(raw)
++		if err != nil {
++			return nil, fmt.Errorf("tsubasa faketcp: invalid listen addr %q: %w", raw, err)
++		}
++		p, err := strconv.Atoi(portStr)
++		if err != nil || p < 1 || p > 65535 {
++			return nil, fmt.Errorf("tsubasa faketcp: invalid listen port in %q", raw)
++		}
++		base = append(base, uint16(p))
++		if host == "" {
++			wantV4, wantV6 = true, true
++			continue
++		}
++		ip, err := netip.ParseAddr(host)
++		if err != nil {
++			return nil, fmt.Errorf("tsubasa faketcp: invalid listen IP in %q: %w", raw, err)
++		}
++		ip = ip.Unmap()
++		if ip.Is6() && ip.IsUnspecified() {
++			wantV4, wantV6 = true, true
++		} else if ip.Is4() && ip.IsUnspecified() {
++			wantV4 = true
++			bindV4 = netip.IPv4Unspecified()
++		} else if ip.Is4() {
++			wantV4 = true
++			if !bindV4.IsValid() {
++				bindV4 = ip
++			} else if bindV4 != ip {
++				bindV4 = netip.IPv4Unspecified()
++			}
++		} else {
++			wantV6 = true
++			if !bindV6.IsValid() {
++				bindV6 = ip
++			} else if bindV6 != ip {
++				bindV6 = netip.IPv6Unspecified()
++			}
++		}
++	}
++	ports, err := tsMergeFakeTCPServerPorts(base, portsStr)
++	if err != nil {
++		return nil, err
++	}
++	var v4, v6 *tsFakeTCPListener
++	var v4Err, v6Err error
++	if wantV4 {
++		v4, v4Err = newTSFakeTCPListener(false, bindV4, ports)
++	}
++	if wantV6 {
++		v6, v6Err = newTSFakeTCPListener(true, bindV6, ports)
++	}
++	if wantV4 && wantV6 {
++		if v4Err != nil && v6Err != nil {
++			return nil, fmt.Errorf("tsubasa faketcp: v4: %v; v6: %v", v4Err, v6Err)
++		}
++		if v4Err == nil && v6Err != nil && !tsIsV6UnsupportedErr(v6Err) {
++			_ = v4.Close()
++			return nil, v6Err
++		}
++		if v4Err != nil && v6Err == nil {
++			return v6, nil
++		}
++		if v6 == nil {
++			return v4, nil
++		}
++		return newTSFakeTCPDualListener(v4, v6), nil
++	}
++	if wantV4 {
++		if v4Err != nil {
++			return nil, v4Err
++		}
++		return v4, nil
++	}
++	if v6Err != nil {
++		return nil, v6Err
++	}
++	return v6, nil
++}
+diff --git a/transport/hysteria/tsubasa/faketcp_other.go b/transport/hysteria/tsubasa/faketcp_other.go
+new file mode 100644
+index 0000000..9130c2a
+--- /dev/null
++++ b/transport/hysteria/tsubasa/faketcp_other.go
+@@ -0,0 +1,30 @@
++//go:build !linux || 386 || s390x
++
++package tsubasa
++
++import (
++	"net"
++	"net/netip"
++)
++
++// FakeTCPWayOut falls back to the default route source-IP probe on platforms
++// where raw-socket FakeTCP is unavailable.
++func FakeTCPWayOut(remote net.Addr, _ string, _ int) (netip.Addr, bool) {
++	return tsDefaultWayOut(remote)
++}
++
++func DialClientPacketConnTsubasaFakeTCP(net.Addr, int, TsubasaOptions) (net.PacketConn, error) {
++	return nil, errFakeTCPUnsupported
++}
++
++func ListenFakeTCPServer(*net.UDPAddr, string) (net.PacketConn, error) {
++	return nil, errFakeTCPUnsupported
++}
++
++func ListenFakeTCPServerMulti([]string, string) (net.PacketConn, error) {
++	return nil, errFakeTCPUnsupported
++}
++
++func IsFakeTCPPacketConn(net.PacketConn) bool {
++	return false
++}
+diff --git a/transport/hysteria/tsubasa/faketcp_test.go b/transport/hysteria/tsubasa/faketcp_test.go
+new file mode 100644
+index 0000000..1fb2695
+--- /dev/null
++++ b/transport/hysteria/tsubasa/faketcp_test.go
+@@ -0,0 +1,654 @@
++package tsubasa
++
++import (
++	"bytes"
++	"crypto/rand"
++	"encoding/binary"
++	"errors"
++	"net"
++	"net/netip"
++	"os/exec"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++)
++
++var (
++	testFTCPIP4 = [4]byte{10, 0, 0, 1}
++	testFTSIP4  = [4]byte{10, 0, 0, 2}
++	testFTCPIP6 = [16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
++	testFTSIP6  = [16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2}
++)
++
++func TestFakeTCPPacketV4RoundTrip(t *testing.T) {
++	in := tsFakeTCPSegment{
++		srcIP: testFTCPIP4, dstIP: testFTSIP4, srcPort: 40000, dstPort: 443,
++		seq: 0x11223344, ack: 0x55667788, flags: tsFakeTCPFlagPSH | tsFakeTCPFlagACK,
++		payload: []byte("tsubasa over fake tcp v4"),
++		window:  1024, id: 7, ttl: 64,
++	}
++	pkt := tsBuildFakeTCPPacketV4(in)
++	out, err := tsParseFakeTCPPacketV4(pkt)
++	if err != nil {
++		t.Fatalf("parse v4: %v", err)
++	}
++	if out.srcIP != testFTCPIP4 || out.dstIP != testFTSIP4 ||
++		out.srcPort != in.srcPort || out.dstPort != in.dstPort ||
++		out.seq != in.seq || out.ack != in.ack || out.flags != in.flags ||
++		!bytes.Equal(out.payload, in.payload) {
++		t.Fatalf("v4 round trip mismatch: %+v", out)
++	}
++}
++
++func TestFakeTCPPacketV4RejectsBadData(t *testing.T) {
++	pkt := tsBuildFakeTCPPacketV4(tsFakeTCPSegment{
++		srcIP: testFTCPIP4, dstIP: testFTSIP4, srcPort: 1, dstPort: 2,
++		seq: 9, flags: tsFakeTCPFlagACK, payload: []byte("abcd"),
++	})
++	pkt[len(pkt)-1] ^= 0xFF
++	if _, err := tsParseFakeTCPPacketV4(pkt); err != errFakeTCPChecksum {
++		t.Fatalf("corrupted packet: got %v, want errFakeTCPChecksum", err)
++	}
++	udp := []byte{0x45, 0, 0, 20, 0, 0, 0, 0, 64, 17, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2}
++	if _, err := tsParseFakeTCPPacketV4(udp); err != errFakeTCPNotTCP {
++		t.Fatalf("UDP packet: got %v, want errFakeTCPNotTCP", err)
++	}
++	good := tsBuildFakeTCPPacketV4(tsFakeTCPSegment{srcIP: testFTCPIP4, dstIP: testFTSIP4, srcPort: 1, dstPort: 2, flags: tsFakeTCPFlagACK})
++	for _, total := range []uint16{0, tsFakeTCPIPv4HdrLen + tsFakeTCPHdrLen - 1, uint16(len(good) + 1)} {
++		bad := append([]byte(nil), good...)
++		binary.BigEndian.PutUint16(bad[2:4], total)
++		if _, err := tsParseFakeTCPPacketV4(bad); err != errFakeTCPShort {
++			t.Fatalf("total %d: got %v, want errFakeTCPShort", total, err)
++		}
++	}
++}
++
++func TestFakeTCPPacketV6RoundTripAndChecksum(t *testing.T) {
++	in := tsFakeTCPSegment{
++		srcPort: 40001, dstPort: 443,
++		seq: 0x01020304, ack: 0x05060708, flags: tsFakeTCPFlagPSH | tsFakeTCPFlagACK,
++		options: []byte{1, 1, 4, 2},
++		payload: []byte("tsubasa over fake tcp v6"),
++		window:  2048,
++	}
++	seg := tsBuildFakeTCPPacketV6(in)
++	if binary.BigEndian.Uint16(seg[16:18]) != 0 {
++		t.Fatalf("v6 segment checksum field must be 0 before kernel fill, got %#x", binary.BigEndian.Uint16(seg[16:18]))
++	}
++	out, err := tsParseFakeTCPPacketV6(seg)
++	if err != nil {
++		t.Fatalf("parse v6: %v", err)
++	}
++	if out.srcPort != in.srcPort || out.dstPort != in.dstPort ||
++		out.seq != in.seq || out.ack != in.ack || out.flags != in.flags ||
++		!bytes.Equal(out.options, in.options) || !bytes.Equal(out.payload, in.payload) {
++		t.Fatalf("v6 round trip mismatch: %+v", out)
++	}
++
++	// Verify IPv6 pseudo-header TCP checksum against naive RFC 1071 sum.
++	csum := tsTCPChecksumV6(testFTCPIP6, testFTSIP6, seg[:24], seg[24:])
++	binary.BigEndian.PutUint16(seg[16:18], csum)
++	if verify := tsTCPChecksumV6(testFTCPIP6, testFTSIP6, seg, nil); verify != 0 {
++		t.Fatalf("v6 checksum verification failed: got %#x, want 0", verify)
++	}
++
++	// Invalid data offset must be rejected.
++	bad := append([]byte(nil), seg...)
++	bad[12] = 0x40 // 16 bytes < 20
++	if _, err := tsParseFakeTCPPacketV6(bad); err != errFakeTCPShort {
++		t.Fatalf("short data offset: got %v, want errFakeTCPShort", err)
++	}
++}
++
++func testFakeTCPHandshake(t *testing.T, cli, srv *tsFakeTCPEndpoint) {
++	t.Helper()
++	syn := cli.Open()
++	if syn == nil {
++		t.Fatal("Open returned nil SYN")
++	}
++	synack, _ := srv.OnPacket(syn)
++	if len(synack) != 1 {
++		t.Fatalf("expected 1 SYN-ACK, got %d", len(synack))
++	}
++	ack, _ := cli.OnPacket(synack[0])
++	if !cli.Established() || len(ack) != 1 {
++		t.Fatalf("client established=%v acks=%d", cli.Established(), len(ack))
++	}
++	srv.OnPacket(ack[0])
++	if !srv.Established() {
++		t.Fatal("server not established after ACK")
++	}
++}
++
++func TestFakeTCPEndpointV4AndV6(t *testing.T) {
++	for _, isV6 := range []bool{false, true} {
++		name := "v4"
++		var cli, srv *tsFakeTCPEndpoint
++		if isV6 {
++			name = "v6"
++			cli = newTSFakeTCPEndpointV6(40000, 443, 1000, false)
++			srv = newTSFakeTCPEndpointV6(443, 40000, 5000, true)
++		} else {
++			cli = newTSFakeTCPEndpointV4(testFTCPIP4, 40000, testFTSIP4, 443, 1000, false)
++			srv = newTSFakeTCPEndpointV4(testFTSIP4, 443, testFTCPIP4, 40000, 5000, true)
++		}
++		t.Run(name, func(t *testing.T) {
++			testFakeTCPHandshake(t, cli, srv)
++			p1 := cli.Seal([]byte("ABCDE"))
++			p2 := cli.Seal([]byte("XYZ"))
++			parse := tsParseFakeTCPPacketV4
++			if isV6 {
++				parse = tsParseFakeTCPPacketV6
++			}
++			s1, _ := parse(p1)
++			s2, _ := parse(p2)
++			if s1.seq != 1001 || s1.ack != 5001 || s2.seq != 1006 {
++				t.Fatalf("unexpected seq/ack: s1=%+v s2=%+v", s1, s2)
++			}
++			if _, d := srv.OnPacket(p2); len(d) != 1 || string(d[0]) != "XYZ" {
++				t.Fatalf("expected XYZ, got %v", d)
++			}
++			if _, d := srv.OnPacket(p1); len(d) != 1 || string(d[0]) != "ABCDE" {
++				t.Fatalf("expected ABCDE, got %v", d)
++			}
++			// ACK must not regress after out-of-order segment.
++			sr, _ := parse(srv.Seal([]byte("ok")))
++			if sr.ack != 1009 {
++				t.Fatalf("expected ack 1009, got %d", sr.ack)
++			}
++			// RFC 5961: off-seq RST must not close established endpoint.
++			badRST := tsFakeTCPSegment{
++				srcIP: testFTCPIP4, dstIP: testFTSIP4, srcPort: 40000, dstPort: 443,
++				seq: 1009 + 1<<20, ack: 5003, flags: tsFakeTCPFlagRST | tsFakeTCPFlagACK, ttl: 64,
++			}
++			var rstRaw []byte
++			if isV6 {
++				rstRaw = tsBuildFakeTCPPacketV6(badRST)
++			} else {
++				rstRaw = tsBuildFakeTCPPacketV4(badRST)
++			}
++			if send, _ := srv.OnPacket(rstRaw); len(send) != 0 || !srv.Established() {
++				t.Fatalf("out-of-window RST must be ignored")
++			}
++			// In-window off-next RST draws an ACK.
++			winRST := badRST
++			winRST.seq = 1009 + 64
++			if isV6 {
++				rstRaw = tsBuildFakeTCPPacketV6(winRST)
++			} else {
++				rstRaw = tsBuildFakeTCPPacketV4(winRST)
++			}
++			if send, _ := srv.OnPacket(rstRaw); len(send) != 1 || !srv.Established() {
++				t.Fatalf("in-window off-next RST should elicit ACK without closing")
++			}
++			// Exact next-byte RST closes endpoint.
++			srv.OnPacket(cli.Reset())
++			if srv.Established() {
++				t.Fatal("exact RST should close endpoint")
++			}
++		})
++	}
++}
++
++func TestFakeTCPPortRangesAndBPF(t *testing.T) {
++	if _, err := tsParseFakeTCPPortRange("40000,40001"); err == nil {
++		t.Fatal("expected comma list to be rejected for client range")
++	}
++	if _, err := tsParseFakeTCPPortRange("40010-40005"); err == nil {
++		t.Fatal("expected inverted range to be rejected")
++	}
++	r, err := tsParseFakeTCPPortRange("")
++	if err != nil || r.first != 40000 || r.last != 40063 {
++		t.Fatalf("default range: got %+v err=%v", r, err)
++	}
++	merged, err := tsMergeFakeTCPServerPorts([]uint16{20004, 443}, "20000-20003,443")
++	if err != nil {
++		t.Fatalf("merge: %v", err)
++	}
++	ranges := tsCoalescePortRanges(merged)
++	if len(ranges) != 2 || ranges[0] != (tsPortRange{443, 443}) || ranges[1] != (tsPortRange{20000, 20004}) {
++		t.Fatalf("unexpected coalesced ranges: %+v", ranges)
++	}
++
++	evalBPF := func(prog []tsBPFInsn, pkt []byte) uint32 {
++		var a, x uint32
++		pc := 0
++		for pc < len(prog) {
++			ins := prog[pc]
++			switch ins.Code {
++			case 0x30:
++				a = uint32(pkt[ins.K])
++			case 0x28:
++				a = uint32(binary.BigEndian.Uint16(pkt[ins.K : ins.K+2]))
++			case 0x54:
++				a &= ins.K
++			case 0x64:
++				a <<= ins.K
++			case 0x07:
++				x = a
++			case 0x48:
++				a = uint32(binary.BigEndian.Uint16(pkt[x+ins.K : x+ins.K+2]))
++			case 0x15:
++				if a == ins.K {
++					pc += int(ins.Jt) + 1
++				} else {
++					pc += int(ins.Jf) + 1
++				}
++				continue
++			case 0x25:
++				if a > ins.K {
++					pc += int(ins.Jt) + 1
++				} else {
++					pc += int(ins.Jf) + 1
++				}
++				continue
++			case 0x35:
++				if a >= ins.K {
++					pc += int(ins.Jt) + 1
++				} else {
++					pc += int(ins.Jf) + 1
++				}
++				continue
++			case 0x06:
++				return ins.K
++			default:
++				t.Fatalf("unknown BPF opcode %#x", ins.Code)
++			}
++			pc++
++		}
++		t.Fatal("BPF fell off end")
++		return 0
++	}
++
++	for _, isV6 := range []bool{false, true} {
++		prog := buildFakeTCPBPFFilter(ranges, isV6)
++		for _, tc := range []struct {
++			port uint16
++			want bool
++		}{
++			{442, false}, {443, true}, {444, false},
++			{19999, false}, {20000, true}, {20002, true}, {20004, true}, {20005, false},
++		} {
++			s := tsFakeTCPSegment{srcIP: testFTCPIP4, dstIP: testFTSIP4, srcPort: 50000, dstPort: tc.port, flags: tsFakeTCPFlagACK}
++			var pkt []byte
++			if isV6 {
++				pkt = tsBuildFakeTCPPacketV6(s)
++			} else {
++				pkt = tsBuildFakeTCPPacketV4(s)
++			}
++			got := evalBPF(prog, pkt) != 0
++			if got != tc.want {
++				t.Fatalf("isV6=%v port=%d: got %v, want %v", isV6, tc.port, got, tc.want)
++			}
++		}
++	}
++}
++
++func TestFakeTCPFirewallFallbacks(t *testing.T) {
++	origLook, origExec := tsFWLookPath, tsFWExec
++	defer func() { tsFWLookPath, tsFWExec = origLook, origExec }()
++
++	ranges := []tsPortRange{{first: 40000, last: 40063}}
++
++	// Tier 1: tagged iptables succeeds and cleans up with tagged -D.
++	t.Run("tier1_tagged_iptables", func(t *testing.T) {
++		var calls []string
++		tsFWLookPath = func(name string) (string, error) {
++			if name == "iptables" {
++				return "/sbin/iptables", nil
++			}
++			return "", exec.ErrNotFound
++		}
++		tsFWExec = func(bin string, args ...string) ([]byte, error) {
++			calls = append(calls, bin+" "+strings.Join(args, " "))
++			if len(args) > 1 && args[1] == "-C" {
++				return nil, errors.New("not found")
++			}
++			return nil, nil
++		}
++		rule, err := tsAddFakeTCPRSTDrop(ranges, false)
++		if err != nil {
++			t.Fatalf("unexpected err: %v", err)
++		}
++		if err := rule.Close(); err != nil {
++			t.Fatalf("close err: %v", err)
++		}
++		if len(calls) != 3 || !strings.Contains(calls[1], "-I OUTPUT") || !strings.Contains(calls[1], "-m comment") || !strings.Contains(calls[2], "-D OUTPUT") || !strings.Contains(calls[2], "-m comment") {
++			t.Fatalf("unexpected calls: %v", calls)
++		}
++	})
++
++	// Tier 2: tagged iptables fails (missing xt_comment), nft succeeds.
++	t.Run("tier2_nft_fallback", func(t *testing.T) {
++		var calls []string
++		tsFWLookPath = func(name string) (string, error) {
++			if name == "ip6tables" {
++				return "/system/bin/ip6tables", nil
++			}
++			if name == "nft" {
++				return "/system/bin/nft", nil
++			}
++			return "", exec.ErrNotFound
++		}
++		tsFWExec = func(bin string, args ...string) ([]byte, error) {
++			line := bin + " " + strings.Join(args, " ")
++			calls = append(calls, line)
++			if strings.HasSuffix(bin, "ip6tables") {
++				return []byte("no comment module"), errors.New("exit 1")
++			}
++			if args[0] == "list" {
++				return nil, errors.New("no such table")
++			}
++			return nil, nil
++		}
++		rule, err := tsAddFakeTCPRSTDrop(ranges, true)
++		if err != nil {
++			t.Fatalf("unexpected err: %v", err)
++		}
++		if err := rule.Close(); err != nil {
++			t.Fatalf("close err: %v", err)
++		}
++		foundAdd, foundDel := false, false
++		for _, c := range calls {
++			if strings.Contains(c, "nft add rule") && strings.Contains(c, "meta nfproto ipv6") {
++				foundAdd = true
++			}
++			if strings.Contains(c, "nft delete table inet tsubasa_faketcp_v6_40000_40063") {
++				foundDel = true
++			}
++		}
++		if !foundAdd || !foundDel {
++			t.Fatalf("expected nft v6 add & delete, got: %v", calls)
++		}
++	})
++
++	// Tier 3: tagged iptables fails and nft is missing -> untagged iptables.
++	t.Run("tier3_untagged_iptables", func(t *testing.T) {
++		var calls []string
++		tsFWLookPath = func(name string) (string, error) {
++			if name == "iptables" {
++				return "/system/bin/iptables", nil
++			}
++			return "", exec.ErrNotFound
++		}
++		tsFWExec = func(bin string, args ...string) ([]byte, error) {
++			joined := strings.Join(args, " ")
++			calls = append(calls, bin+" "+joined)
++			if strings.Contains(joined, "-m comment") || strings.Contains(joined, " -C ") {
++				return []byte("xt_comment missing"), errors.New("exit 1")
++			}
++			return nil, nil
++		}
++		rule, err := tsAddFakeTCPRSTDrop(ranges, false)
++		if err != nil {
++			t.Fatalf("unexpected err: %v", err)
++		}
++		if err := rule.Close(); err != nil {
++			t.Fatalf("close err: %v", err)
++		}
++		last := calls[len(calls)-1]
++		if !strings.Contains(last, "-D OUTPUT") || strings.Contains(last, "-m comment") {
++			t.Fatalf("expected untagged -D cleanup, got: %v", calls)
++		}
++	})
++
++	// Pre-existing rule must not be deleted on Close.
++	t.Run("preexisting_left_alone", func(t *testing.T) {
++		var calls []string
++		tsFWLookPath = func(name string) (string, error) {
++			if name == "iptables" {
++				return "/sbin/iptables", nil
++			}
++			return "", exec.ErrNotFound
++		}
++		tsFWExec = func(bin string, args ...string) ([]byte, error) {
++			calls = append(calls, bin+" "+strings.Join(args, " "))
++			return nil, nil // -C succeeds
++		}
++		rule, err := tsAddFakeTCPRSTDrop(ranges, false)
++		if err != nil {
++			t.Fatalf("unexpected err: %v", err)
++		}
++		if err := rule.Close(); err != nil {
++			t.Fatalf("close err: %v", err)
++		}
++		if len(calls) != 1 {
++			t.Fatalf("expected only -C call, got: %v", calls)
++		}
++	})
++}
++
++type memFakeTCPWire struct {
++	ep     *tsFakeTCPEndpoint
++	peer   *memFakeTCPWire
++	addr   *net.UDPAddr
++	recvCh chan []byte
++	closed chan struct{}
++	once   sync.Once
++	readDL *tsDeadlineState
++}
++
++func newMemFakeTCPPair(isV6 bool) (*memFakeTCPWire, *memFakeTCPWire) {
++	var cliEP, srvEP *tsFakeTCPEndpoint
++	var cliAddr, srvAddr *net.UDPAddr
++	if isV6 {
++		cliEP = newTSFakeTCPEndpointV6(40000, 443, 1234, false)
++		srvEP = newTSFakeTCPEndpointV6(443, 40000, 5678, true)
++		cliAddr = net.UDPAddrFromAddrPort(netip.AddrPortFrom(netip.AddrFrom16(testFTCPIP6), 40000))
++		srvAddr = net.UDPAddrFromAddrPort(netip.AddrPortFrom(netip.AddrFrom16(testFTSIP6), 443))
++	} else {
++		cliEP = newTSFakeTCPEndpointV4(testFTCPIP4, 40000, testFTSIP4, 443, 1234, false)
++		srvEP = newTSFakeTCPEndpointV4(testFTSIP4, 443, testFTCPIP4, 40000, 5678, true)
++		cliAddr = net.UDPAddrFromAddrPort(netip.AddrPortFrom(netip.AddrFrom4(testFTCPIP4), 40000))
++		srvAddr = net.UDPAddrFromAddrPort(netip.AddrPortFrom(netip.AddrFrom4(testFTSIP4), 443))
++	}
++	syn := cliEP.Open()
++	synack, _ := srvEP.OnPacket(syn)
++	ack, _ := cliEP.OnPacket(synack[0])
++	srvEP.OnPacket(ack[0])
++
++	c := &memFakeTCPWire{ep: cliEP, addr: cliAddr, recvCh: make(chan []byte, 256), closed: make(chan struct{}), readDL: newTsDeadlineState()}
++	s := &memFakeTCPWire{ep: srvEP, addr: srvAddr, recvCh: make(chan []byte, 256), closed: make(chan struct{}), readDL: newTsDeadlineState()}
++	c.peer = s
++	s.peer = c
++	return c, s
++}
++
++func (m *memFakeTCPWire) ReadFrom(p []byte) (int, net.Addr, error) {
++	dl, notify := m.readDL.load()
++	var t *time.Timer
++	var timer <-chan time.Time
++	if !dl.IsZero() {
++		wait := time.Until(dl)
++		if wait <= 0 {
++			return 0, nil, tsTimeoutErr{}
++		}
++		t = time.NewTimer(wait)
++		timer = t.C
++	}
++	select {
++	case raw := <-m.recvCh:
++		if t != nil {
++			t.Stop()
++		}
++		return copy(p, raw), m.peer.addr, nil
++	case <-notify:
++		if t != nil {
++			t.Stop()
++		}
++		return 0, nil, tsTimeoutErr{}
++	case <-timer:
++		return 0, nil, tsTimeoutErr{}
++	case <-m.closed:
++		if t != nil {
++			t.Stop()
++		}
++		return 0, nil, net.ErrClosed
++	}
++}
++
++func (m *memFakeTCPWire) WriteTo(p []byte, _ net.Addr) (int, error) {
++	raw := m.ep.Seal(p)
++	if raw == nil {
++		return 0, net.ErrClosed
++	}
++	_, delivered := m.peer.ep.OnPacket(raw)
++	for _, d := range delivered {
++		select {
++		case m.peer.recvCh <- d:
++		case <-m.peer.closed:
++			return 0, net.ErrClosed
++		}
++	}
++	return len(p), nil
++}
++
++func (m *memFakeTCPWire) Close() error {
++	m.once.Do(func() { close(m.closed) })
++	return nil
++}
++func (m *memFakeTCPWire) LocalAddr() net.Addr               { return m.addr }
++func (m *memFakeTCPWire) SetDeadline(t time.Time) error     { m.readDL.set(t); return nil }
++func (m *memFakeTCPWire) SetReadDeadline(t time.Time) error { m.readDL.set(t); return nil }
++func (m *memFakeTCPWire) SetWriteDeadline(time.Time) error  { return nil }
++
++func TestFakeTCPZeroImpactAndEndToEnd(t *testing.T) {
++	// Zero-impact check: FakeTCP=false preserves exact MTU budget.
++	off := TsubasaOptions{Password: "pw", MTU: 1400, Window: "none", FakeTCP: false}
++	_, _, _, _, _, _, maxOff, err := off.normalize()
++	if err != nil || maxOff != 1400 {
++		t.Fatalf("FakeTCP=false normalize: maxWire=%d err=%v, want 1400", maxOff, err)
++	}
++	on := TsubasaOptions{Password: "pw", MTU: 1400, Window: "none", FakeTCP: true}
++	_, _, _, _, _, _, maxOn, err := on.normalize()
++	if err != nil || maxOn != 1400-tsFakeTCPWireOverhead {
++		t.Fatalf("FakeTCP=true normalize: maxWire=%d err=%v, want %d", maxOn, err, 1400-tsFakeTCPWireOverhead)
++	}
++	// FakeTCPPorts ignored when FakeTCP=false.
++	offBadPort := TsubasaOptions{Password: "pw", FakeTCP: false, FakeTCPPorts: "invalid"}
++	if err := ValidateTsubasaOptions(offBadPort); err != nil {
++		t.Fatalf("FakeTCP=false should not fail on FakeTCPPorts: %v", err)
++	}
++	onBadPort := TsubasaOptions{Password: "pw", FakeTCP: true, FakeTCPPorts: "invalid"}
++	if err := ValidateTsubasaOptions(onBadPort); err == nil {
++		t.Fatal("FakeTCP=true should reject invalid FakeTCPPorts")
++	}
++
++	// End-to-end tsubasa crypto + FEC over in-memory FakeTCP wire (v4 and v6).
++	for _, isV6 := range []bool{false, true} {
++		name := "v4"
++		if isV6 {
++			name = "v6"
++		}
++		t.Run(name, func(t *testing.T) {
++			cRaw, sRaw := newMemFakeTCPPair(isV6)
++			opts := TsubasaOptions{Password: "e2e-faketcp-pass", Window: "none", FakeTCP: true}
++			srv, err := WrapServerPacketConnTsubasa(sRaw, opts)
++			if err != nil {
++				t.Fatalf("wrap server: %v", err)
++			}
++			defer srv.Close()
++			cli, err := WrapClientPacketConnTsubasa([]net.PacketConn{cRaw}, sRaw.addr, opts)
++			if err != nil {
++				t.Fatalf("wrap client: %v", err)
++			}
++			defer cli.Close()
++
++			payload := make([]byte, 1200)
++			_, _ = rand.Read(payload)
++			if _, err := cli.WriteTo(payload, sRaw.addr); err != nil {
++				t.Fatalf("cli WriteTo: %v", err)
++			}
++			_ = srv.SetReadDeadline(time.Now().Add(2 * time.Second))
++			buf := make([]byte, 2048)
++			n, from, err := srv.ReadFrom(buf)
++			if err != nil {
++				t.Fatalf("srv ReadFrom: %v", err)
++			}
++			if !bytes.Equal(buf[:n], payload) {
++				t.Fatalf("server payload mismatch: len=%d want=%d", n, len(payload))
++			}
++			if _, err := srv.WriteTo(payload, from); err != nil {
++				t.Fatalf("srv WriteTo: %v", err)
++			}
++			_ = cli.SetReadDeadline(time.Now().Add(2 * time.Second))
++			n, _, err = cli.ReadFrom(buf)
++			if err != nil {
++				t.Fatalf("cli ReadFrom: %v", err)
++			}
++			if !bytes.Equal(buf[:n], payload) {
++				t.Fatalf("client payload mismatch: len=%d want=%d", n, len(payload))
++			}
++		})
++	}
++}
++
++func TestFakeTCPServerAcceptsReconnectSYN(t *testing.T) {
++	for _, isV6 := range []bool{false, true} {
++		name := "v4"
++		if isV6 {
++			name = "v6"
++		}
++		t.Run(name, func(t *testing.T) {
++			var cli, srv *tsFakeTCPEndpoint
++			if isV6 {
++				cli = newTSFakeTCPEndpointV6(40000, 443, 1000, false)
++				srv = newTSFakeTCPEndpointV6(443, 40000, 5000, true)
++			} else {
++				cli = newTSFakeTCPEndpointV4(testFTCPIP4, 40000, testFTSIP4, 443, 1000, false)
++				srv = newTSFakeTCPEndpointV4(testFTSIP4, 443, testFTCPIP4, 40000, 5000, true)
++			}
++			syn1 := cli.Open()
++			synack1, _ := srv.OnPacket(syn1)
++			if len(synack1) != 1 {
++				t.Fatalf("expected initial SYN-ACK, got %d", len(synack1))
++			}
++			// SYN retransmit in SynRcvd with same ISN must reuse state.
++			if srv.shouldResetForSYN(1000) {
++				t.Fatal("SYN retransmit in SynRcvd must not reset endpoint")
++			}
++			// Different ISN in SynRcvd must trigger reset for a fresh flow.
++			if !srv.shouldResetForSYN(2000) {
++				t.Fatal("new SYN with different ISN in SynRcvd must reset endpoint")
++			}
++			// After handshake (Estab), any new SYN must reset endpoint.
++			ack1, _ := cli.OnPacket(synack1[0])
++			srv.OnPacket(ack1[0])
++			if !srv.Established() {
++				t.Fatal("server should be established")
++			}
++			if !srv.shouldResetForSYN(1000) || !srv.shouldResetForSYN(2000) {
++				t.Fatal("SYN in Established must reset endpoint")
++			}
++			// After RST (Closed), any new SYN must reset endpoint.
++			srv.OnPacket(cli.Reset())
++			if srv.Established() || !srv.isClosed() {
++				t.Fatal("server should be closed after RST")
++			}
++			if !srv.shouldResetForSYN(1000) || !srv.shouldResetForSYN(2000) {
++				t.Fatal("SYN in Closed must reset endpoint")
++			}
++		})
++	}
++}
++
++func TestFakeTCPNftTableNameBounded(t *testing.T) {
++	ranges := make([]tsPortRange, 0, 32)
++	for i := 0; i < 32; i++ {
++		p := uint16(20000 + i*2)
++		ranges = append(ranges, tsPortRange{first: p, last: p})
++	}
++	n1 := tsNftRSTTable(ranges, false)
++	n2 := tsNftRSTTable(ranges, false)
++	n6 := tsNftRSTTable(ranges, true)
++	if n1 != n2 {
++		t.Fatalf("expected deterministic nft table name: %q != %q", n1, n2)
++	}
++	if len(n1) > 60 || len(n6) > 60 {
++		t.Fatalf("nft table name exceeds 60 bytes: v4=%d (%q) v6=%d (%q)", len(n1), n1, len(n6), n6)
++	}
++	if n1 == n6 {
++		t.Fatalf("v4 and v6 nft table names must differ: %q", n1)
++	}
 +}
 diff --git a/transport/hysteria/tsubasa/fec.go b/transport/hysteria/tsubasa/fec.go
 new file mode 100644
