@@ -94,6 +94,23 @@ jobs:
             darwin-amd64-v3.gz darwin-amd64-v1.gz darwin-arm64.gz \
             windows-amd64-v3.zip windows-amd64-v1.zip windows-arm64.zip
 
+      - name: Bundle WinDivert for Windows amd64
+        if: steps.ver.outputs.exists == 'false'
+        working-directory: src
+        run: |
+          WINDIVERT_DIR=$(mktemp -d)
+          curl -fsSL -o "${WINDIVERT_DIR}/WinDivert-2.2.2-A.zip" \
+            "https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip"
+          echo "63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15  ${WINDIVERT_DIR}/WinDivert-2.2.2-A.zip" | sha256sum -c -
+          unzip -q -j "${WINDIVERT_DIR}/WinDivert-2.2.2-A.zip" \
+            "WinDivert-2.2.2-A/x64/WinDivert.dll" \
+            "WinDivert-2.2.2-A/x64/WinDivert64.sys" \
+            -d "${WINDIVERT_DIR}/x64"
+          for z in bin/mihomo-windows-amd64-*.zip; do
+            zip -q -j "${z}" "${WINDIVERT_DIR}/x64/WinDivert.dll" "${WINDIVERT_DIR}/x64/WinDivert64.sys"
+          done
+          rm -rf "${WINDIVERT_DIR}"
+
       - name: Build android-arm64-v8
         if: steps.ver.outputs.exists == 'false'
         working-directory: src

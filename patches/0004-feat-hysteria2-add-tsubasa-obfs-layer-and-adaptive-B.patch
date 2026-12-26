@@ -1,11 +1,11 @@
-From 94f296197599d8fbd641c233fefa447d0a362618 Mon Sep 17 00:00:00 2001
+From 2733d47dae749daa6838f056d96ea6a583d923ae Mon Sep 17 00:00:00 2001
 From: Syncony <110027245+Syncony@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 11:51:40 +0800
 Subject: [PATCH] feat(hysteria2): add tsubasa obfs layer and adaptive
  Brutal/BBR CC
 
 ---
- adapter/outbound/hysteria2.go                 |  225 +-
+ adapter/outbound/hysteria2.go                 |  239 +-
  adapter/outbound/hysteria2_test.go            |   53 +
  listener/config/hysteria2.go                  |   10 +
  listener/inbound/hysteria2.go                 |   20 +
@@ -14,19 +14,20 @@ Subject: [PATCH] feat(hysteria2): add tsubasa obfs layer and adaptive
  transport/hysteria/tsubasa/autowire.go        |  268 +
  transport/hysteria/tsubasa/batch_linux.go     |  126 +
  transport/hysteria/tsubasa/batch_other.go     |   24 +
- transport/hysteria/tsubasa/conn.go            | 4596 +++++++++++++++++
- transport/hysteria/tsubasa/faketcp.go         |  982 ++++
+ transport/hysteria/tsubasa/conn.go            | 4599 +++++++++++++++++
+ transport/hysteria/tsubasa/faketcp.go         | 1032 ++++
  transport/hysteria/tsubasa/faketcp_batch.go   |  349 ++
  transport/hysteria/tsubasa/faketcp_fw.go      |  206 +
- transport/hysteria/tsubasa/faketcp_linux.go   | 1532 ++++++
- transport/hysteria/tsubasa/faketcp_other.go   |   32 +
- .../hysteria/tsubasa/faketcp_pieces_linux.go  |  321 ++
- transport/hysteria/tsubasa/faketcp_test.go    |  974 ++++
+ transport/hysteria/tsubasa/faketcp_linux.go   | 1676 ++++++
+ .../hysteria/tsubasa/faketcp_linux_test.go    |   44 +
+ transport/hysteria/tsubasa/faketcp_other.go   |   38 +
+ .../hysteria/tsubasa/faketcp_pieces_linux.go  |  322 ++
+ transport/hysteria/tsubasa/faketcp_test.go    |  997 ++++
  transport/hysteria/tsubasa/faketcp_track.go   |  102 +
  .../hysteria/tsubasa/faketcp_track_linux.go   |   30 +
  .../hysteria/tsubasa/faketcp_track_other.go   |    7 +
- transport/hysteria/tsubasa/faketcp_windows.go | 1159 +++++
- .../tsubasa/faketcp_windows_312_test.go       |  310 ++
+ transport/hysteria/tsubasa/faketcp_windows.go | 1460 ++++++
+ .../tsubasa/faketcp_windows_312_test.go       |  363 ++
  transport/hysteria/tsubasa/fec.go             | 1120 ++++
  transport/hysteria/tsubasa/fec_kernel.go      |   46 +
  .../hysteria/tsubasa/fec_kernel_amd64.go      |  259 +
@@ -50,7 +51,7 @@ Subject: [PATCH] feat(hysteria2): add tsubasa obfs layer and adaptive
  transport/tuic/congestion_v2/brutal.go        |  215 +-
  transport/tuic/congestion_v2/chance.go        |   75 +
  transport/tuic/congestion_v2/path_memory.go   |  179 +
- 45 files changed, 23673 insertions(+), 130 deletions(-)
+ 46 files changed, 24312 insertions(+), 130 deletions(-)
  create mode 100644 adapter/outbound/hysteria2_test.go
  create mode 100644 transport/hysteria/tsubasa/autowire.go
  create mode 100644 transport/hysteria/tsubasa/batch_linux.go
@@ -60,6 +61,7 @@ Subject: [PATCH] feat(hysteria2): add tsubasa obfs layer and adaptive
  create mode 100644 transport/hysteria/tsubasa/faketcp_batch.go
  create mode 100644 transport/hysteria/tsubasa/faketcp_fw.go
  create mode 100644 transport/hysteria/tsubasa/faketcp_linux.go
+ create mode 100644 transport/hysteria/tsubasa/faketcp_linux_test.go
  create mode 100644 transport/hysteria/tsubasa/faketcp_other.go
  create mode 100644 transport/hysteria/tsubasa/faketcp_pieces_linux.go
  create mode 100644 transport/hysteria/tsubasa/faketcp_test.go
@@ -90,10 +92,16 @@ Subject: [PATCH] feat(hysteria2): add tsubasa obfs layer and adaptive
  create mode 100644 transport/tuic/congestion_v2/path_memory.go
 
 diff --git a/adapter/outbound/hysteria2.go b/adapter/outbound/hysteria2.go
-index 4731611..111240c 100644
+index 4731611..6ad0fa7 100644
 --- a/adapter/outbound/hysteria2.go
 +++ b/adapter/outbound/hysteria2.go
-@@ -12,9 +12,11 @@ import (
+@@ -7,14 +7,17 @@ import (
+ 	"net"
+ 	"net/netip"
+ 	"strconv"
++	"sync"
+ 	"time"
+ 
  	N "github.com/metacubex/mihomo/common/net"
  	"github.com/metacubex/mihomo/common/utils"
  	"github.com/metacubex/mihomo/component/ca"
@@ -105,7 +113,7 @@ index 4731611..111240c 100644
  	"github.com/metacubex/mihomo/transport/tuic/common"
  
  	"github.com/metacubex/http"
-@@ -50,6 +52,18 @@ type Hysteria2Option struct {
+@@ -50,6 +53,18 @@ type Hysteria2Option struct {
  	ObfsPassword      string     `proxy:"obfs-password,omitempty"`
  	ObfsMinPacketSize int        `proxy:"obfs-min-packet-size,omitempty"`
  	ObfsMaxPacketSize int        `proxy:"obfs-max-packet-size,omitempty"`
@@ -124,7 +132,7 @@ index 4731611..111240c 100644
  	SNI               string     `proxy:"sni,omitempty"`
  	ECHOpts           ECHOptions `proxy:"ech-opts,omitempty"`
  	SkipCertVerify    bool       `proxy:"skip-cert-verify,omitempty"`
-@@ -146,6 +160,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
+@@ -146,6 +161,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
  	var salamanderPassword string
  	var geckoPassword string
  	var geckoMinPacketSize, geckoMaxPacketSize int
@@ -132,7 +140,7 @@ index 4731611..111240c 100644
  	if len(option.Obfs) > 0 {
  		if option.ObfsPassword == "" {
  			return nil, errors.New("missing obfs password")
-@@ -157,6 +172,8 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
+@@ -157,6 +173,8 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
  			geckoPassword = option.ObfsPassword
  			geckoMinPacketSize = option.ObfsMinPacketSize
  			geckoMaxPacketSize = option.ObfsMaxPacketSize
@@ -141,7 +149,7 @@ index 4731611..111240c 100644
  		default:
  			return nil, fmt.Errorf("unknown obfs type: %s", option.Obfs)
  		}
-@@ -203,6 +220,83 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
+@@ -203,6 +221,89 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
  		MaxStreamReceiveWindow:         option.MaxStreamReceiveWindow,
  		InitialConnectionReceiveWindow: option.InitialConnectionReceiveWindow,
  		MaxConnectionReceiveWindow:     option.MaxConnectionReceiveWindow,
@@ -150,6 +158,12 @@ index 4731611..111240c 100644
 +
 +	var tsubasaOpts tsubasa.TsubasaOptions
 +	if useTsubasaObfs {
++		if option.ObfsFakeTCP || option.ObfsFakeTCPAuto {
++			tsubasaInitOnce.Do(func() {
++				tsubasa.SetFakeTCPWarnLogger(log.Warnln)
++				tsubasa.SetWinDivertSearchDir(C.Path.HomeDir())
++			})
++		}
 +		tsubasaOpts = tsubasa.TsubasaOptions{
 +			Password:  option.ObfsPassword,
 +			FEC:       option.ObfsFEC,
@@ -225,7 +239,7 @@ index 4731611..111240c 100644
  	}
  
  	clientOptions := hysteria2.ClientOptions{
-@@ -221,12 +315,28 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
+@@ -221,12 +322,28 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
  		UdpMTU:             option.UdpMTU,
  		ServerAddress:      M.ParseSocksaddr(addr),
  		PacketListener:     outbound.dialer,
@@ -256,7 +270,7 @@ index 4731611..111240c 100644
  		}),
  		SetBBRCongestion: func(quicConn *quic.Conn) {
  			common.SetCongestionController(quicConn, "bbr", option.CWND, option.BBRProfile)
-@@ -319,3 +429,114 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
+@@ -319,3 +436,121 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
  
  	return outbound, nil
  }
@@ -289,6 +303,8 @@ index 4731611..111240c 100644
 +	}
 +	return ""
 +}
++
++var tsubasaInitOnce sync.Once
 +
 +type tsubasaPacketDialer struct {
 +	inner           qtls.PacketDialer
@@ -334,17 +350,22 @@ index 4731611..111240c 100644
 +	}
 +	opts := d.opts
 +	if opts.FakeTCPAuto {
-+		if opts.FakeTCPInterface == "" {
-+			opts.FakeTCPInterface = d.iface
++		baseIface := opts.FakeTCPInterface
++		if baseIface == "" {
++			baseIface = d.iface
 +		}
-+		opts.FakeTCPInterface = resolveFakeTCPInterface(opts.FakeTCPInterface, rAddrPort.Addr())
-+		if opts.FakeTCPMark == 0 {
-+			opts.FakeTCPMark = d.mark
++		baseMark := opts.FakeTCPMark
++		if baseMark == 0 {
++			baseMark = d.mark
 +		}
-+		if opts.FakeTCPMark == 0 {
-+			opts.FakeTCPMark = int(dialer.DefaultRoutingMark.Load())
-+		}
-+		dialFT, closeFT := tsubasa.NewFakeTCPDialer(opts.FakeTCPPorts, opts.FakeTCPInterface, opts.FakeTCPMark)
++		dialFT, closeFT := tsubasa.NewFakeTCPDialerWithResolver(opts.FakeTCPPorts, func(remote net.Addr) (string, int) {
++			iface := resolveFakeTCPInterface(baseIface, remoteAddrIP(remote))
++			mark := baseMark
++			if mark == 0 {
++				mark = int(dialer.DefaultRoutingMark.Load())
++			}
++			return iface, mark
++		})
 +		opts.DialFakeTCPPath = dialFT
 +		prevClose := opts.OnClose
 +		opts.OnClose = func() error {
@@ -1096,10 +1117,10 @@ index 0000000..b355f97
 +func (r *tsBatchReader) item(i int) ([]byte, net.Addr) { return nil, nil }
 diff --git a/transport/hysteria/tsubasa/conn.go b/transport/hysteria/tsubasa/conn.go
 new file mode 100644
-index 0000000..59755c4
+index 0000000..64bc0e2
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/conn.go
-@@ -0,0 +1,4596 @@
+@@ -0,0 +1,4599 @@
 +package tsubasa
 +
 +import (
@@ -4149,6 +4170,9 @@ index 0000000..59755c4
 +	}
 +	go c.readLoop(path, conn)
 +	p := c.sess.sealFrame(path, tsFrameKeepalive, nil, 0)
++	if IsFakeTCPPacketConn(conn) && c.sess.peerRecordFraming.Load() {
++		p = tsFakeTCPWrapRecord(nil, p)
++	}
 +	_, _ = conn.WriteTo(p, target)
 +	return nil
 +}
@@ -5698,10 +5722,10 @@ index 0000000..59755c4
 +}
 diff --git a/transport/hysteria/tsubasa/faketcp.go b/transport/hysteria/tsubasa/faketcp.go
 new file mode 100644
-index 0000000..c0d938f
+index 0000000..d40f78b
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/faketcp.go
-@@ -0,0 +1,982 @@
+@@ -0,0 +1,1032 @@
 +package tsubasa
 +
 +import (
@@ -6222,14 +6246,57 @@ index 0000000..c0d938f
 +	return srcIP, dstIP, s, nil
 +}
 +
++var (
++	tsFakeTCPWarnMu sync.RWMutex
++	tsFakeTCPWarnFn func(format string, args ...any)
++
++	tsWinDivertDirMu sync.RWMutex
++	tsWinDivertDir   string
++)
++
++// SetFakeTCPWarnLogger registers a warning logger for FakeTCP diagnostics.
++func SetFakeTCPWarnLogger(fn func(format string, args ...any)) {
++	tsFakeTCPWarnMu.Lock()
++	tsFakeTCPWarnFn = fn
++	tsFakeTCPWarnMu.Unlock()
++}
++
++func tsFakeTCPWarnf(format string, args ...any) {
++	tsFakeTCPWarnMu.RLock()
++	fn := tsFakeTCPWarnFn
++	tsFakeTCPWarnMu.RUnlock()
++	if fn != nil {
++		fn(format, args...)
++	}
++}
++
++// SetWinDivertSearchDir configures a fallback directory (such as mihomo HomeDir)
++// searched when WinDivert.dll is not beside the executable.
++func SetWinDivertSearchDir(dir string) {
++	tsWinDivertDirMu.Lock()
++	tsWinDivertDir = strings.TrimSpace(dir)
++	tsWinDivertDirMu.Unlock()
++}
++
++func getWinDivertSearchDir() string {
++	tsWinDivertDirMu.RLock()
++	dir := tsWinDivertDir
++	tsWinDivertDirMu.RUnlock()
++	return dir
++}
++
 +// tsBuildWinDivertFlowFilter formats a WinDivert network-layer filter capturing
-+// inbound TCP segments for one exact 4-tuple flow.
++// inbound (or loopback) TCP segments for one exact 4-tuple flow.
 +func tsBuildWinDivertFlowFilter(isV6 bool, peerIP netip.Addr, peerPort, localPort uint16) string {
 +	ipPart := "ip and ip.SrcAddr == " + peerIP.String()
 +	if isV6 {
 +		ipPart = "ipv6 and ipv6.SrcAddr == " + peerIP.String()
 +	}
-+	return fmt.Sprintf("inbound and %s and tcp.SrcPort == %d and tcp.DstPort == %d", ipPart, peerPort, localPort)
++	dirPart := "inbound"
++	if peerIP.Unmap().IsLoopback() {
++		dirPart = "loopback"
++	}
++	return fmt.Sprintf("%s and %s and tcp.SrcPort == %d and tcp.DstPort == %d", dirPart, ipPart, peerPort, localPort)
 +}
 +
 +// tsBuildWinDivertFilter formats a WinDivert network-layer filter capturing
@@ -6570,6 +6637,10 @@ index 0000000..c0d938f
 +}
 +
 +func (e *tsFakeTCPEndpoint) OnPacket(raw []byte) (send [][]byte, deliver [][]byte) {
++	return e.OnPacketTrusted(raw, false)
++}
++
++func (e *tsFakeTCPEndpoint) OnPacketTrusted(raw []byte, csumValid bool) (send [][]byte, deliver [][]byte) {
 +	var (
 +		s            tsFakeTCPSegment
 +		srcIP6       [16]byte
@@ -6593,6 +6664,9 @@ index 0000000..c0d938f
 +		return nil, nil
 +	}
 +	sound := func() bool {
++		if csumValid {
++			return true
++		}
 +		switch checkSumKind {
 +		case 1:
 +			return tsSegmentSoundV4(s.srcIP, s.dstIP, tcpSlice)
@@ -7253,10 +7327,10 @@ index 0000000..7a8ff43
 +}
 diff --git a/transport/hysteria/tsubasa/faketcp_linux.go b/transport/hysteria/tsubasa/faketcp_linux.go
 new file mode 100644
-index 0000000..43f0e3c
+index 0000000..4710714
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/faketcp_linux.go
-@@ -0,0 +1,1532 @@
+@@ -0,0 +1,1676 @@
 +//go:build linux && !386 && !s390x
 +
 +package tsubasa
@@ -7392,6 +7466,9 @@ index 0000000..43f0e3c
 +	if ip, ok := FakeTCPWayOut(remote, iface, mark); ok && ip.IsValid() {
 +		return ip, nil
 +	}
++	if iface != "" || mark != 0 {
++		return netip.Addr{}, fmt.Errorf("tsubasa faketcp: cannot determine local IP for %v via iface=%q mark=%d", remote, iface, mark)
++	}
 +	if ip, ok := tsDefaultWayOut(remote); ok && ip.IsValid() {
 +		return ip, nil
 +	}
@@ -7418,6 +7495,92 @@ index 0000000..43f0e3c
 +
 +const tsMaxHoldPorts = 128
 +
++type tsLinuxPortKey struct {
++	isV6 bool
++	port uint16
++}
++
++var (
++	tsLinuxPortMu    sync.Mutex
++	tsLinuxUsedPorts = make(map[tsLinuxPortKey]struct{})
++)
++
++func tsLinuxTryReservePort(isV6 bool, port uint16) bool {
++	key := tsLinuxPortKey{isV6: isV6, port: port}
++	tsLinuxPortMu.Lock()
++	defer tsLinuxPortMu.Unlock()
++	if _, busy := tsLinuxUsedPorts[key]; busy {
++		return false
++	}
++	tsLinuxUsedPorts[key] = struct{}{}
++	return true
++}
++
++func tsLinuxReleasePort(isV6 bool, port uint16) {
++	tsLinuxPortMu.Lock()
++	delete(tsLinuxUsedPorts, tsLinuxPortKey{isV6: isV6, port: port})
++	tsLinuxPortMu.Unlock()
++}
++
++// tsHoldSingleFakeTCPPort binds and listens on one dummy TCP socket with a BPF
++// drop-all filter so the kernel TCP stack suppresses RSTs for port without
++// touching iptables/nftables.
++func tsHoldSingleFakeTCPPort(isV6 bool, port uint16, bindIP netip.Addr) (int, error) {
++	family := syscall.AF_INET
++	if isV6 {
++		family = syscall.AF_INET6
++	}
++	dropAll := [1]syscall.SockFilter{{Code: 0x06, K: 0}} // BPF_RET|BPF_K 0
++	fprog := syscall.SockFprog{Len: 1, Filter: &dropAll[0]}
++	fd, err := syscall.Socket(family, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
++	if err != nil {
++		return -1, err
++	}
++	_, _, errno := syscall.Syscall6(
++		syscall.SYS_SETSOCKOPT,
++		uintptr(fd),
++		uintptr(syscall.SOL_SOCKET),
++		uintptr(syscall.SO_ATTACH_FILTER),
++		uintptr(unsafe.Pointer(&fprog)),
++		unsafe.Sizeof(fprog),
++		0,
++	)
++	runtime.KeepAlive(&dropAll)
++	runtime.KeepAlive(&fprog)
++	if errno != 0 {
++		_ = syscall.Close(fd)
++		return -1, errno
++	}
++	_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1)
++	if isV6 {
++		if err := syscall.SetsockoptInt(fd, syscall.IPPROTO_IPV6, syscall.IPV6_V6ONLY, 1); err != nil {
++			_ = syscall.Close(fd)
++			return -1, err
++		}
++		var sa syscall.SockaddrInet6
++		sa.Port = int(port)
++		if bindIP.IsValid() && bindIP.Is6() && !bindIP.IsUnspecified() {
++			sa.Addr = bindIP.As16()
++		}
++		err = syscall.Bind(fd, &sa)
++	} else {
++		var sa syscall.SockaddrInet4
++		sa.Port = int(port)
++		if bindIP.IsValid() && bindIP.Is4() && !bindIP.IsUnspecified() {
++			sa.Addr = bindIP.As4()
++		}
++		err = syscall.Bind(fd, &sa)
++	}
++	if err == nil {
++		err = syscall.Listen(fd, 1)
++	}
++	if err != nil {
++		_ = syscall.Close(fd)
++		return -1, err
++	}
++	return fd, nil
++}
++
 +// tsHoldFakeTCPPorts binds and listens on dummy TCP sockets with a BPF drop-all
 +// filter so the kernel TCP stack suppresses RSTs for our fake-TCP ports without
 +// touching iptables/nftables. Any failure closes all opened fds and lets the
@@ -7433,67 +7596,16 @@ index 0000000..43f0e3c
 +	if total == 0 {
 +		return nil, errors.New("tsubasa faketcp: no ports to hold")
 +	}
-+	family := syscall.AF_INET
-+	if isV6 {
-+		family = syscall.AF_INET6
-+	}
 +	fds := make([]int, 0, total)
 +	closeAll := func() {
 +		for _, fd := range fds {
 +			_ = syscall.Close(fd)
 +		}
 +	}
-+	dropAll := [1]syscall.SockFilter{{Code: 0x06, K: 0}} // BPF_RET|BPF_K 0
-+	fprog := syscall.SockFprog{Len: 1, Filter: &dropAll[0]}
 +	for _, r := range ranges {
 +		for p := int(r.first); p <= int(r.last); p++ {
-+			fd, err := syscall.Socket(family, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
++			fd, err := tsHoldSingleFakeTCPPort(isV6, uint16(p), bindIP)
 +			if err != nil {
-+				closeAll()
-+				return nil, err
-+			}
-+			_, _, errno := syscall.Syscall6(
-+				syscall.SYS_SETSOCKOPT,
-+				uintptr(fd),
-+				uintptr(syscall.SOL_SOCKET),
-+				uintptr(syscall.SO_ATTACH_FILTER),
-+				uintptr(unsafe.Pointer(&fprog)),
-+				unsafe.Sizeof(fprog),
-+				0,
-+			)
-+			runtime.KeepAlive(&dropAll)
-+			runtime.KeepAlive(&fprog)
-+			if errno != 0 {
-+				_ = syscall.Close(fd)
-+				closeAll()
-+				return nil, errno
-+			}
-+			_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1)
-+			if isV6 {
-+				if err := syscall.SetsockoptInt(fd, syscall.IPPROTO_IPV6, syscall.IPV6_V6ONLY, 1); err != nil {
-+					_ = syscall.Close(fd)
-+					closeAll()
-+					return nil, err
-+				}
-+				var sa syscall.SockaddrInet6
-+				sa.Port = p
-+				if bindIP.IsValid() && bindIP.Is6() && !bindIP.IsUnspecified() {
-+					sa.Addr = bindIP.As16()
-+				}
-+				err = syscall.Bind(fd, &sa)
-+			} else {
-+				var sa syscall.SockaddrInet4
-+				sa.Port = p
-+				if bindIP.IsValid() && bindIP.Is4() && !bindIP.IsUnspecified() {
-+					sa.Addr = bindIP.As4()
-+				}
-+				err = syscall.Bind(fd, &sa)
-+			}
-+			if err == nil {
-+				err = syscall.Listen(fd, 1)
-+			}
-+			if err != nil {
-+				_ = syscall.Close(fd)
 +				closeAll()
 +				return nil, err
 +			}
@@ -7511,6 +7623,8 @@ index 0000000..43f0e3c
 +	iface string,
 +	mark int,
 +	bufTarget int,
++	suppressRST bool,
++	enablePieces bool,
 +	onPacket func(src netip.AddrPort, dstIP4 [4]byte, seg tsFakeTCPSegment, raw []byte),
 +) (*tsFakeTCPRawSock, error) {
 +	family := syscall.AF_INET
@@ -7562,16 +7676,21 @@ index 0000000..43f0e3c
 +	}
 +	var heldFDs []int
 +	var rstRule *tsFakeTCPRSTRule
-+	if fds, holdErr := tsHoldFakeTCPPorts(ranges, isV6, bindIP); holdErr == nil {
-+		heldFDs = fds
-+	} else {
-+		rstRule, err = tsAddFakeTCPRSTDrop(ranges, isV6)
-+		if err != nil {
-+			_ = syscall.Close(fd)
-+			return nil, err
++	if suppressRST {
++		if fds, holdErr := tsHoldFakeTCPPorts(ranges, isV6, bindIP); holdErr == nil {
++			heldFDs = fds
++		} else {
++			rstRule, err = tsAddFakeTCPRSTDrop(ranges, isV6)
++			if err != nil {
++				_ = syscall.Close(fd)
++				return nil, err
++			}
 +		}
 +	}
-+	pieces := tsOpenFakeTCPPieces(isV6, iface, mark)
++	var pieces *tsFakeTCPPieces
++	if enablePieces {
++		pieces = tsOpenFakeTCPPieces(isV6, iface, mark)
++	}
 +	return &tsFakeTCPRawSock{
 +		fd:       fd,
 +		isV6:     isV6,
@@ -7780,7 +7899,7 @@ index 0000000..43f0e3c
 +		byPort:   make(map[uint16]*tsFakeTCPClientConn),
 +		nextPort: pr.first + uint16(tsRandFakeTCPISN()%span),
 +	}
-+	s, err := openTSFakeTCPRawSock(isV6, [16]byte{}, false, []tsPortRange{pr}, iface, mark, tsClientSocketBuffer, pool.onPacket)
++	s, err := openTSFakeTCPRawSock(isV6, [16]byte{}, false, []tsPortRange{pr}, iface, mark, tsClientSocketBuffer, false, false, pool.onPacket)
 +	if err != nil {
 +		return nil, err
 +	}
@@ -7838,31 +7957,55 @@ index 0000000..43f0e3c
 +		return nil, fmt.Errorf("tsubasa faketcp: address family mismatch for %v", target)
 +	}
 +	isn := tsRandFakeTCPISN()
-+	p.mu.Lock()
-+	if p.closed {
-+		p.mu.Unlock()
-+		return nil, net.ErrClosed
-+	}
 +	total := int(p.portRng.last) - int(p.portRng.first) + 1
 +	var (
 +		localPort uint16
++		heldFD    = -1
++		rstRule   *tsFakeTCPRSTRule
 +		found     bool
 +	)
 +	for i := 0; i < total; i++ {
++		p.mu.Lock()
++		if p.closed {
++			p.mu.Unlock()
++			return nil, net.ErrClosed
++		}
 +		port := p.nextPort
 +		if p.nextPort >= p.portRng.last {
 +			p.nextPort = p.portRng.first
 +		} else {
 +			p.nextPort++
 +		}
-+		if _, busy := p.byPort[port]; !busy {
++		_, busy := p.byPort[port]
++		p.mu.Unlock()
++		if busy {
++			continue
++		}
++		if !tsLinuxTryReservePort(p.isV6, port) {
++			continue
++		}
++		fd, holdErr := tsHoldSingleFakeTCPPort(p.isV6, port, p.localIP)
++		if holdErr == nil {
 +			localPort = port
++			heldFD = fd
 +			found = true
 +			break
 +		}
++		if errors.Is(holdErr, syscall.EADDRINUSE) {
++			tsLinuxReleasePort(p.isV6, port)
++			continue
++		}
++		rule, fwErr := tsAddFakeTCPRSTDrop([]tsPortRange{{first: port, last: port}}, p.isV6)
++		if fwErr != nil {
++			tsLinuxReleasePort(p.isV6, port)
++			return nil, fwErr
++		}
++		localPort = port
++		rstRule = rule
++		found = true
++		break
 +	}
 +	if !found {
-+		p.mu.Unlock()
 +		return nil, fmt.Errorf("tsubasa faketcp: client port range %s exhausted", p.portRng.spelt("-"))
 +	}
 +	var ep *tsFakeTCPEndpoint
@@ -7879,11 +8022,20 @@ index 0000000..43f0e3c
 +		pool:      p,
 +		ep:        ep,
 +		localPort: localPort,
++		heldFD:    heldFD,
++		rstRule:   rstRule,
 +		peer:      ap,
 +		peerAddr:  net.UDPAddrFromAddrPort(ap),
 +		recvCh:    make(chan tsFakeTCPRawItem, 1024),
 +		readDL:    newTsDeadlineState(),
 +		closed:    make(chan struct{}),
++	}
++	p.mu.Lock()
++	if p.closed {
++		p.mu.Unlock()
++		c.releaseHold()
++		tsLinuxReleasePort(p.isV6, localPort)
++		return nil, net.ErrClosed
 +	}
 +	p.byPort[localPort] = c
 +	p.mu.Unlock()
@@ -7943,12 +8095,25 @@ index 0000000..43f0e3c
 +	pool      *tsFakeTCPClientPool
 +	ep        *tsFakeTCPEndpoint
 +	localPort uint16
++	heldFD    int
++	rstRule   *tsFakeTCPRSTRule
 +	peer      netip.AddrPort
 +	peerAddr  *net.UDPAddr
 +	recvCh    chan tsFakeTCPRawItem
 +	readDL    *tsDeadlineState
 +	closed    chan struct{}
 +	closeOnce sync.Once
++}
++
++func (c *tsFakeTCPClientConn) releaseHold() {
++	if c.rstRule != nil {
++		_ = c.rstRule.Close()
++		c.rstRule = nil
++	}
++	if c.heldFD >= 0 {
++		_ = syscall.Close(c.heldFD)
++		c.heldFD = -1
++	}
 +}
 +
 +func (c *tsFakeTCPClientConn) ReadFrom(b []byte) (int, net.Addr, error) {
@@ -8045,6 +8210,8 @@ index 0000000..43f0e3c
 +	c.closeOnce.Do(func() {
 +		close(c.closed)
 +		c.pool.releasePort(c.localPort, c)
++		c.releaseHold()
++		tsLinuxReleasePort(c.pool.isV6, c.localPort)
 +	})
 +}
 +
@@ -8055,6 +8222,8 @@ index 0000000..43f0e3c
 +		}
 +		close(c.closed)
 +		c.pool.releasePort(c.localPort, c)
++		c.releaseHold()
++		tsLinuxReleasePort(c.pool.isV6, c.localPort)
 +	})
 +	return nil
 +}
@@ -8140,22 +8309,58 @@ index 0000000..43f0e3c
 +
 +// NewFakeTCPDialer returns a lazy single-path FakeTCP dialer for faketcp-auto.
 +func NewFakeTCPDialer(ports, iface string, mark int) (func(net.Addr) (net.PacketConn, error), func() error) {
++	return NewFakeTCPDialerWithResolver(ports, func(net.Addr) (string, int) {
++		return iface, mark
++	})
++}
++
++// NewFakeTCPDialerWithResolver returns a lazy single-path FakeTCP dialer that
++// re-evaluates interface, routing mark, and local IP on each dial, replacing
++// the cached pool when the egress route changes.
++func NewFakeTCPDialerWithResolver(ports string, resolve func(net.Addr) (string, int)) (func(net.Addr) (net.PacketConn, error), func() error) {
 +	var (
-+		mu   sync.Mutex
-+		pool *tsFakeTCPClientPool
-+		done bool
++		mu        sync.Mutex
++		pool      *tsFakeTCPClientPool
++		poolIface string
++		poolMark  int
++		retired   []*tsFakeTCPClientPool
++		done      bool
 +	)
 +	dial := func(remote net.Addr) (net.PacketConn, error) {
 +		tsGoFirst()
++		var curIface string
++		var curMark int
++		if resolve != nil {
++			curIface, curMark = resolve(remote)
++		}
++		curIP, ipErr := tsFakeTCPPickLocalIP(remote, curIface, curMark)
 +		mu.Lock()
 +		if done {
 +			mu.Unlock()
 +			return nil, net.ErrClosed
 +		}
 +		p := pool
++		needNew := p == nil
++		var toClose *tsFakeTCPClientPool
++		if p != nil && (curIface != poolIface || curMark != poolMark || (ipErr == nil && curIP.IsValid() && curIP != p.localIP)) {
++			p.mu.Lock()
++			empty := len(p.byPort) == 0
++			p.mu.Unlock()
++			if empty {
++				toClose = p
++			} else {
++				retired = append(retired, p)
++			}
++			pool = nil
++			p = nil
++			needNew = true
++		}
 +		mu.Unlock()
-+		if p == nil {
-+			np, err := newTSFakeTCPClientPool(remote, ports, iface, mark)
++		if toClose != nil {
++			_ = toClose.Close()
++		}
++		if needNew {
++			np, err := newTSFakeTCPClientPool(remote, ports, curIface, curMark)
 +			if err != nil {
 +				return nil, err
 +			}
@@ -8165,12 +8370,17 @@ index 0000000..43f0e3c
 +				_ = np.Close()
 +				return nil, net.ErrClosed
 +			}
-+			if pool != nil {
++			if pool != nil && poolIface == curIface && poolMark == curMark && pool.localIP == np.localIP {
 +				p = pool
 +				mu.Unlock()
 +				_ = np.Close()
 +			} else {
++				if pool != nil {
++					retired = append(retired, pool)
++				}
 +				pool = np
++				poolIface = curIface
++				poolMark = curMark
 +				p = np
 +				mu.Unlock()
 +			}
@@ -8182,11 +8392,19 @@ index 0000000..43f0e3c
 +		done = true
 +		p := pool
 +		pool = nil
++		old := retired
++		retired = nil
 +		mu.Unlock()
++		var err error
 +		if p != nil {
-+			return p.Close()
++			err = p.Close()
 +		}
-+		return nil
++		for _, rp := range old {
++			if e := rp.Close(); e != nil && err == nil {
++				err = e
++			}
++		}
++		return err
 +	}
 +	return dial, closeFn
 +}
@@ -8236,7 +8454,7 @@ index 0000000..43f0e3c
 +		l.filterIP6 = true
 +		l.bindIP6 = bindIP.As16()
 +	}
-+	s, err := openTSFakeTCPRawSock(isV6, l.bindIP6, l.filterIP6, ranges, "", 0, tsServerSocketBuffer, l.onPacket)
++	s, err := openTSFakeTCPRawSock(isV6, l.bindIP6, l.filterIP6, ranges, "", 0, tsServerSocketBuffer, true, true, l.onPacket)
 +	if err != nil {
 +		return nil, err
 +	}
@@ -8789,12 +9007,62 @@ index 0000000..43f0e3c
 +	}
 +	return v6, nil
 +}
+diff --git a/transport/hysteria/tsubasa/faketcp_linux_test.go b/transport/hysteria/tsubasa/faketcp_linux_test.go
+new file mode 100644
+index 0000000..abaa99c
+--- /dev/null
++++ b/transport/hysteria/tsubasa/faketcp_linux_test.go
+@@ -0,0 +1,44 @@
++//go:build linux && !386 && !s390x
++
++package tsubasa
++
++import (
++	"net"
++	"testing"
++	"unsafe"
++
++	"golang.org/x/sys/unix"
++)
++
++func TestSendmmsgHeaderLayout(t *testing.T) {
++	want := unsafe.Sizeof(unix.Msghdr{}) + unsafe.Sizeof(uintptr(0))
++	if got := unsafe.Sizeof(tsMmsghdr{}); got != want {
++		t.Fatalf("sizeof(tsMmsghdr)=%d, want %d (sizeof(unix.Msghdr)=%d)", got, want, unsafe.Sizeof(unix.Msghdr{}))
++	}
++}
++
++func TestFakeTCPPickLocalIPStrictWhenBound(t *testing.T) {
++	remote := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 1), Port: 443}
++	if ip, err := tsFakeTCPPickLocalIP(remote, "nonexistent-ts-iface0", 0); err == nil {
++		t.Fatalf("expected error for missing explicit iface, got ip=%v", ip)
++	}
++}
++
++func TestLinuxGlobalPortReservation(t *testing.T) {
++	const testPort = 45321
++	if !tsLinuxTryReservePort(false, testPort) {
++		t.Fatalf("expected initial reservation of port %d to succeed", testPort)
++	}
++	defer tsLinuxReleasePort(false, testPort)
++	if tsLinuxTryReservePort(false, testPort) {
++		t.Fatalf("expected duplicate reservation of port %d to fail", testPort)
++	}
++	if !tsLinuxTryReservePort(true, testPort) {
++		t.Fatalf("expected IPv6 reservation of port %d to be independent", testPort)
++	}
++	tsLinuxReleasePort(true, testPort)
++	tsLinuxReleasePort(false, testPort)
++	if !tsLinuxTryReservePort(false, testPort) {
++		t.Fatalf("expected port %d to be reusable after release", testPort)
++	}
++}
 diff --git a/transport/hysteria/tsubasa/faketcp_other.go b/transport/hysteria/tsubasa/faketcp_other.go
 new file mode 100644
-index 0000000..77260cc
+index 0000000..a05cdee
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/faketcp_other.go
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,38 @@
 +//go:build (!linux && !windows) || (linux && (386 || s390x))
 +
 +package tsubasa
@@ -8816,6 +9084,12 @@ index 0000000..77260cc
 +	}, func() error { return nil }
 +}
 +
++func NewFakeTCPDialerWithResolver(_ string, _ func(net.Addr) (string, int)) (func(net.Addr) (net.PacketConn, error), func() error) {
++	return func(net.Addr) (net.PacketConn, error) {
++		return nil, errFakeTCPUnsupported
++	}, func() error { return nil }
++}
++
 +func DialClientPacketConnTsubasaFakeTCP(net.Addr, int, TsubasaOptions) (net.PacketConn, error) {
 +	return nil, errFakeTCPUnsupported
 +}
@@ -8829,10 +9103,10 @@ index 0000000..77260cc
 +}
 diff --git a/transport/hysteria/tsubasa/faketcp_pieces_linux.go b/transport/hysteria/tsubasa/faketcp_pieces_linux.go
 new file mode 100644
-index 0000000..b21af39
+index 0000000..1d2516a
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/faketcp_pieces_linux.go
-@@ -0,0 +1,321 @@
+@@ -0,0 +1,322 @@
 +//go:build linux && !386 && !s390x
 +
 +package tsubasa
@@ -9082,14 +9356,15 @@ index 0000000..b21af39
 +	return s[:len(s)-len(suffix)], true
 +}
 +
++// tsMmsghdr matches Linux struct mmsghdr on both 32-bit and 64-bit targets.
++type tsMmsghdr struct {
++	hdr unix.Msghdr
++	len uint32
++}
++
 +// tsSendmmsgRaw submits up to tsFakeTCPMaxRun scatter-gather (hdr, payload)
 +// segments to peer in a single SYS_SENDMMSG call.
 +func tsSendmmsgRaw(fd int, isV6 bool, peer netip.Addr, hdrs [][tsFakeTCPHdrMost]byte, hlen int, data [][]byte) (int, error) {
-+	type mmsghdr struct {
-+		hdr unix.Msghdr
-+		len uint32
-+		_   [4]byte
-+	}
 +	n := len(data)
 +	if n == 0 {
 +		return 0, nil
@@ -9099,7 +9374,7 @@ index 0000000..b21af39
 +	}
 +	var (
 +		iovs [tsFakeTCPMaxRun * 2]unix.Iovec
-+		msgs [tsFakeTCPMaxRun]mmsghdr
++		msgs [tsFakeTCPMaxRun]tsMmsghdr
 +		sa4  unix.RawSockaddrInet4
 +		sa6  unix.RawSockaddrInet6
 +		name *byte
@@ -9156,10 +9431,10 @@ index 0000000..b21af39
 +}
 diff --git a/transport/hysteria/tsubasa/faketcp_test.go b/transport/hysteria/tsubasa/faketcp_test.go
 new file mode 100644
-index 0000000..98728d4
+index 0000000..77ca525
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/faketcp_test.go
-@@ -0,0 +1,974 @@
+@@ -0,0 +1,997 @@
 +package tsubasa
 +
 +import (
@@ -10133,6 +10408,29 @@ index 0000000..98728d4
 +	if got, want := tsBuildWinDivertFlowFilter(true, ip6, 8402, 51235), "inbound and ipv6 and ipv6.SrcAddr == 2001:db8::1 and tcp.SrcPort == 8402 and tcp.DstPort == 51235"; got != want {
 +		t.Fatalf("v6 flow filter: got %q, want %q", got, want)
 +	}
++	lo4 := netip.MustParseAddr("127.0.0.1")
++	lo6 := netip.MustParseAddr("::1")
++	if got, want := tsBuildWinDivertFlowFilter(false, lo4, 8401, 51234), "loopback and ip and ip.SrcAddr == 127.0.0.1 and tcp.SrcPort == 8401 and tcp.DstPort == 51234"; got != want {
++		t.Fatalf("v4 loopback flow filter: got %q, want %q", got, want)
++	}
++	if got, want := tsBuildWinDivertFlowFilter(true, lo6, 8402, 51235), "loopback and ipv6 and ipv6.SrcAddr == ::1 and tcp.SrcPort == 8402 and tcp.DstPort == 51235"; got != want {
++		t.Fatalf("v6 loopback flow filter: got %q, want %q", got, want)
++	}
++}
++
++func TestFakeTCPOnPacketTrustedChecksum(t *testing.T) {
++	cli := newTSFakeTCPEndpointV4(testFTCPIP4, 40000, testFTSIP4, 443, 1000, false)
++	srv := newTSFakeTCPEndpointV4(testFTSIP4, 443, testFTCPIP4, 40000, 5000, true)
++	syn := append([]byte(nil), cli.Open()...)
++	// Zero out TCP checksum to simulate hardware/offload partial checksum.
++	syn[tsFakeTCPIPv4HdrLen+16] = 0
++	syn[tsFakeTCPIPv4HdrLen+17] = 0
++	if send, _ := srv.OnPacketTrusted(syn, false); len(send) != 0 {
++		t.Fatal("untrusted zero-checksum SYN must be rejected")
++	}
++	if send, _ := srv.OnPacketTrusted(syn, true); len(send) != 1 {
++		t.Fatalf("trusted zero-checksum SYN must be accepted, got %d replies", len(send))
++	}
 +}
 diff --git a/transport/hysteria/tsubasa/faketcp_track.go b/transport/hysteria/tsubasa/faketcp_track.go
 new file mode 100644
@@ -10293,10 +10591,10 @@ index 0000000..7ad17ee
 +func tsLoosenFakeTCPConntrack(netip.Addr, netip.Addr, uint16, uint16, bool) {}
 diff --git a/transport/hysteria/tsubasa/faketcp_windows.go b/transport/hysteria/tsubasa/faketcp_windows.go
 new file mode 100644
-index 0000000..63a97d4
+index 0000000..c8d4fe9
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/faketcp_windows.go
-@@ -0,0 +1,1159 @@
+@@ -0,0 +1,1460 @@
 +//go:build windows
 +
 +package tsubasa
@@ -10333,6 +10631,7 @@ index 0000000..63a97d4
 +
 +	tsDivertLayerNetwork = 0
 +	tsDivertOutbound     = 1 << 17
++	tsDivertLoopback     = 1 << 18
 +	tsDivertIPv6         = 1 << 20
 +	tsDivertIPChecksum   = 1 << 21
 +	tsDivertTCPChecksum  = 1 << 22
@@ -10341,6 +10640,14 @@ index 0000000..63a97d4
 +	tsDivertMostPackets  = 16384
 +	tsDivertQueueSize    = 2
 +	tsDivertQueueBytes   = 8 << 20
++
++	tsWinRouteLifetimeSec  = 120
++	tsWinRouteRefreshEvery = 40 * time.Second
++	tsWinErrObjExists      = 5010
++	tsWinErrAddrInUse      = syscall.Errno(10048) // WSAEADDRINUSE
++	tsWinErrInvalidImgHash = syscall.Errno(577)   // ERROR_INVALID_IMAGE_HASH
++	tsWinErrDriverBlocked  = syscall.Errno(1275)  // ERROR_DRIVER_BLOCKED
++	tsWinErrSvcDelPending  = syscall.Errno(1072)  // ERROR_SERVICE_MARKED_FOR_DELETE
 +)
 +
 +type tsWinDivertBatch struct {
@@ -10367,6 +10674,7 @@ index 0000000..63a97d4
 +	recvEx   *syscall.LazyProc
 +	setParam *syscall.LazyProc
 +	send     *syscall.LazyProc
++	sendEx   *syscall.LazyProc
 +	shutdown *syscall.LazyProc
 +	close    *syscall.LazyProc
 +}
@@ -10377,14 +10685,14 @@ index 0000000..63a97d4
 +)
 +
 +func loadTSWinDivert() (*tsWinDivertProcs, error) {
-+	if runtime.GOARCH != "amd64" && runtime.GOARCH != "386" {
++	if runtime.GOARCH != "amd64" {
 +		return nil, fmt.Errorf("tsubasa faketcp: WinDivert has no driver for Windows on %s", runtime.GOARCH)
 +	}
 +	tsDivertMu.Lock()
 +	defer tsDivertMu.Unlock()
 +	if tsDivertProcs != nil {
 +		if err := tsDivertProcs.dll.Load(); err != nil {
-+			return nil, fmt.Errorf("tsubasa faketcp: fake TCP on Windows needs WinDivert.dll and WinDivert64.sys beside the executable: %w", err)
++			return nil, fmt.Errorf("tsubasa faketcp: fake TCP on Windows needs WinDivert.dll and WinDivert64.sys beside the executable (or in home dir): %w", err)
 +		}
 +		return tsDivertProcs, nil
 +	}
@@ -10393,9 +10701,20 @@ index 0000000..63a97d4
 +		return nil, fmt.Errorf("tsubasa faketcp: cannot locate executable directory for WinDivert.dll: %w", err)
 +	}
 +	dllPath := filepath.Join(filepath.Dir(exe), "WinDivert.dll")
++	if _, statErr := os.Stat(dllPath); statErr != nil {
++		if fallback := getWinDivertSearchDir(); fallback != "" {
++			altDLL := filepath.Join(fallback, "WinDivert.dll")
++			altSys := filepath.Join(fallback, "WinDivert64.sys")
++			if fi1, e1 := os.Stat(altDLL); e1 == nil && !fi1.IsDir() {
++				if fi2, e2 := os.Stat(altSys); e2 == nil && !fi2.IsDir() {
++					dllPath = altDLL
++				}
++			}
++		}
++	}
 +	dll := syscall.NewLazyDLL(dllPath)
 +	if err := dll.Load(); err != nil {
-+		return nil, fmt.Errorf("tsubasa faketcp: fake TCP on Windows needs WinDivert.dll and WinDivert64.sys beside the executable: %w", err)
++		return nil, fmt.Errorf("tsubasa faketcp: fake TCP on Windows needs WinDivert.dll and WinDivert64.sys beside the executable (or in home dir): %w", err)
 +	}
 +	recvEx := dll.NewProc("WinDivertRecvEx")
 +	if err := recvEx.Find(); err != nil {
@@ -10405,6 +10724,10 @@ index 0000000..63a97d4
 +	if err := setParam.Find(); err != nil {
 +		setParam = nil
 +	}
++	sendEx := dll.NewProc("WinDivertSendEx")
++	if err := sendEx.Find(); err != nil {
++		sendEx = nil
++	}
 +	p := &tsWinDivertProcs{
 +		dll:      dll,
 +		open:     dll.NewProc("WinDivertOpen"),
@@ -10412,6 +10735,7 @@ index 0000000..63a97d4
 +		recvEx:   recvEx,
 +		setParam: setParam,
 +		send:     dll.NewProc("WinDivertSend"),
++		sendEx:   sendEx,
 +		shutdown: dll.NewProc("WinDivertShutdown"),
 +		close:    dll.NewProc("WinDivertClose"),
 +	}
@@ -10473,6 +10797,7 @@ index 0000000..63a97d4
 +	tsProcInitIPForwardEntry   = tsIPHlpDLL.NewProc("InitializeIpForwardEntry")
 +	tsProcGetBestRoute2        = tsIPHlpDLL.NewProc("GetBestRoute2")
 +	tsProcCreateIPForwardEntry = tsIPHlpDLL.NewProc("CreateIpForwardEntry2")
++	tsProcSetIPForwardEntry    = tsIPHlpDLL.NewProc("SetIpForwardEntry2")
 +	tsProcDeleteIPForwardEntry = tsIPHlpDLL.NewProc("DeleteIpForwardEntry2")
 +)
 +
@@ -10483,14 +10808,54 @@ index 0000000..63a97d4
 +}
 +
 +var (
-+	tsWinRouteMu    sync.Mutex
-+	tsWinHostRoutes = make(map[netip.Addr]*tsWinHostRouteEntry)
++	tsWinRouteMu      sync.Mutex
++	tsWinHostRoutes   = make(map[netip.Addr]*tsWinHostRouteEntry)
++	tsWinRouteStopCh  chan struct{}
 +)
++
++func tsWinEnsureRouteRefresherLocked() {
++	if tsWinRouteStopCh != nil {
++		return
++	}
++	stop := make(chan struct{})
++	tsWinRouteStopCh = stop
++	go func() {
++		tick := time.NewTicker(tsWinRouteRefreshEvery)
++		defer tick.Stop()
++		for {
++			select {
++			case <-stop:
++				return
++			case <-tick.C:
++				tsWinRouteMu.Lock()
++				for ip, ent := range tsWinHostRoutes {
++					row := ent.row
++					row.ValidLifetime = tsWinRouteLifetimeSec
++					row.PreferredLifetime = tsWinRouteLifetimeSec
++					ret, _, _ := tsProcSetIPForwardEntry.Call(uintptr(unsafe.Pointer(&row)))
++					if ret != 0 {
++						tsFakeTCPWarnf("tsubasa faketcp: refresh host route %s failed (code=%d)", ip, ret)
++					}
++				}
++				tsWinRouteMu.Unlock()
++			}
++		}
++	}()
++}
++
++func tsWinStopRouteRefresherLocked() {
++	if len(tsWinHostRoutes) == 0 && tsWinRouteStopCh != nil {
++		close(tsWinRouteStopCh)
++		tsWinRouteStopCh = nil
++	}
++}
 +
 +// tsWinAcquireHostRoute installs a temporary /32 or /128 host route for peerIP
 +// via ifaceName when the OS default route does not already point at ifaceName
 +// (e.g. Windows TUN mode with auto-route), because WinDivertSend ignores IfIdx
 +// for outbound packets and relies purely on the OS routing table.
++// Routes use a finite lifetime refreshed periodically so a crash or kill does
++// not leave a permanent static route behind.
 +func tsWinAcquireHostRoute(peerIP netip.Addr, ifaceName string) func() {
 +	noop := func() {}
 +	peerIP = peerIP.Unmap()
@@ -10499,6 +10864,7 @@ index 0000000..63a97d4
 +	}
 +	ifaceObj, err := net.InterfaceByName(ifaceName)
 +	if err != nil {
++		tsFakeTCPWarnf("tsubasa faketcp: lookup interface %q for host route %s failed: %v", ifaceName, peerIP, err)
 +		return noop
 +	}
 +	ifaceIdx := uint32(ifaceObj.Index)
@@ -10522,6 +10888,7 @@ index 0000000..63a97d4
 +				if ent.refCount <= 0 {
 +					_, _, _ = tsProcDeleteIPForwardEntry.Call(uintptr(unsafe.Pointer(&ent.row)))
 +					delete(tsWinHostRoutes, ip)
++					tsWinStopRouteRefresherLocked()
 +				}
 +			})
 +		}
@@ -10563,6 +10930,7 @@ index 0000000..63a97d4
 +		uintptr(unsafe.Pointer(&physSrc)),
 +	)
 +	if ret != 0 {
++		tsFakeTCPWarnf("tsubasa faketcp: GetBestRoute2 for %s via %q failed (code=%d)", peerIP, ifaceName, ret)
 +		return noop
 +	}
 +
@@ -10573,22 +10941,34 @@ index 0000000..63a97d4
 +	row.DestinationPrefix = tsIPAddressPrefix{Prefix: dst, PrefixLength: prefixLen}
 +	row.NextHop = physBest.NextHop
 +	row.Metric = 0
++	row.ValidLifetime = tsWinRouteLifetimeSec
++	row.PreferredLifetime = tsWinRouteLifetimeSec
 +
 +	if exists {
 +		_, _, _ = tsProcDeleteIPForwardEntry.Call(uintptr(unsafe.Pointer(&entry.row)))
 +		ret, _, _ = tsProcCreateIPForwardEntry.Call(uintptr(unsafe.Pointer(&row)))
++		if ret == tsWinErrObjExists {
++			ret, _, _ = tsProcSetIPForwardEntry.Call(uintptr(unsafe.Pointer(&row)))
++		}
 +		if ret != 0 {
++			tsFakeTCPWarnf("tsubasa faketcp: update host route %s via %q failed (code=%d)", peerIP, ifaceName, ret)
 +			delete(tsWinHostRoutes, peerIP)
++			tsWinStopRouteRefresherLocked()
 +			return noop
 +		}
 +		entry.row = row
 +		entry.ifaceIdx = ifaceIdx
 +		entry.refCount++
++		tsWinEnsureRouteRefresherLocked()
 +		return makeRelease(peerIP)
 +	}
 +
 +	ret, _, _ = tsProcCreateIPForwardEntry.Call(uintptr(unsafe.Pointer(&row)))
++	if ret == tsWinErrObjExists {
++		ret, _, _ = tsProcSetIPForwardEntry.Call(uintptr(unsafe.Pointer(&row)))
++	}
 +	if ret != 0 {
++		tsFakeTCPWarnf("tsubasa faketcp: install host route %s via %q failed (code=%d)", peerIP, ifaceName, ret)
 +		return noop
 +	}
 +	tsWinHostRoutes[peerIP] = &tsWinHostRouteEntry{
@@ -10596,6 +10976,7 @@ index 0000000..63a97d4
 +		ifaceIdx: ifaceIdx,
 +		refCount: 1,
 +	}
++	tsWinEnsureRouteRefresherLocked()
 +	return makeRelease(peerIP)
 +}
 +
@@ -10639,6 +11020,70 @@ index 0000000..63a97d4
 +	tsWinPortMu.Lock()
 +	delete(tsWinUsedPorts, tsWinPortKey{isV6: isV6, port: port})
 +	tsWinPortMu.Unlock()
++}
++
++// tsWinHoldPort reserves a local TCP port in Windows tcpip.sys by binding an
++// unbound SOCK_STREAM socket (without SO_REUSEADDR or Listen) so other
++// processes cannot pick the same ephemeral port.
++func tsWinHoldPort(localIP netip.Addr, isV6 bool, port uint16) (syscall.Handle, error) {
++	family := syscall.AF_INET
++	if isV6 {
++		family = syscall.AF_INET6
++	}
++	h, err := syscall.Socket(family, syscall.SOCK_STREAM, syscall.IPPROTO_TCP)
++	if err != nil {
++		return syscall.InvalidHandle, err
++	}
++	if isV6 {
++		_ = syscall.SetsockoptInt(h, syscall.IPPROTO_IPV6, syscall.IPV6_V6ONLY, 1)
++		sa := &syscall.SockaddrInet6{Port: int(port)}
++		if localIP.IsValid() && localIP.Is6() && !localIP.IsUnspecified() {
++			sa.Addr = localIP.As16()
++		}
++		err = syscall.Bind(h, sa)
++	} else {
++		sa := &syscall.SockaddrInet4{Port: int(port)}
++		if localIP.IsValid() && localIP.Is4() && !localIP.IsUnspecified() {
++			sa.Addr = localIP.As4()
++		}
++		err = syscall.Bind(h, sa)
++	}
++	if err != nil {
++		_ = syscall.Closesocket(h)
++		return syscall.InvalidHandle, err
++	}
++	return h, nil
++}
++
++func tsWinReservePortWithBind(localIP netip.Addr, isV6 bool, pr tsPortRange, avoidPort uint16) (uint16, syscall.Handle, error) {
++	span := int(pr.last) - int(pr.first) + 1
++	start := int(tsRandFakeTCPWinISN() % uint32(span))
++	for i := 0; i < span; i++ {
++		port := pr.first + uint16((start+i)%span)
++		if avoidPort != 0 && port == avoidPort {
++			continue
++		}
++		key := tsWinPortKey{isV6: isV6, port: port}
++		tsWinPortMu.Lock()
++		_, busy := tsWinUsedPorts[key]
++		if !busy {
++			tsWinUsedPorts[key] = struct{}{}
++		}
++		tsWinPortMu.Unlock()
++		if busy {
++			continue
++		}
++		h, err := tsWinHoldPort(localIP, isV6, port)
++		if err != nil {
++			tsWinReleasePort(isV6, port)
++			if errors.Is(err, tsWinErrAddrInUse) {
++				continue
++			}
++			return 0, syscall.InvalidHandle, fmt.Errorf("tsubasa faketcp: bind local TCP port %d: %w", port, err)
++		}
++		return port, h, nil
++	}
++	return 0, syscall.InvalidHandle, fmt.Errorf("tsubasa faketcp: client port range %s exhausted", pr.spelt("-"))
 +}
 +
 +func tsRandFakeTCPWinISN() uint32 {
@@ -10739,7 +11184,7 @@ index 0000000..63a97d4
 +	closed    chan struct{}
 +	closeMu   sync.RWMutex
 +	once      sync.Once
-+	onPacket  func(raw []byte)
++	onPacket  func(raw []byte, csumValid bool)
 +	onClosed  func()
 +}
 +
@@ -10747,7 +11192,7 @@ index 0000000..63a97d4
 +	isV6 bool,
 +	peer netip.AddrPort,
 +	localPort uint16,
-+	onPacket func(raw []byte),
++	onPacket func(raw []byte, csumValid bool),
 +	onClosed func(),
 +) (*tsFakeTCPWinSock, error) {
 +	procs, err := loadTSWinDivert()
@@ -10766,6 +11211,12 @@ index 0000000..63a97d4
 +			return nil, errors.New("tsubasa faketcp: fake TCP on Windows needs an administrator (WinDivert driver)")
 +		case syscall.ERROR_FILE_NOT_FOUND:
 +			return nil, errors.New("tsubasa faketcp: WinDivert64.sys is not beside WinDivert.dll")
++		case tsWinErrInvalidImgHash:
++			return nil, errors.New("tsubasa faketcp: Windows rejected WinDivert64.sys driver signature (ERROR_INVALID_IMAGE_HASH)")
++		case tsWinErrDriverBlocked:
++			return nil, errors.New("tsubasa faketcp: WinDivert64.sys was blocked by Windows/antivirus (ERROR_DRIVER_BLOCKED)")
++		case tsWinErrSvcDelPending:
++			return nil, errors.New("tsubasa faketcp: WinDivert service is marked for deletion; wait or reboot (ERROR_SERVICE_MARKED_FOR_DELETE)")
 +		}
 +		return nil, fmt.Errorf("tsubasa faketcp: WinDivertOpen: %w", callErr)
 +	}
@@ -10790,7 +11241,15 @@ index 0000000..63a97d4
 +
 +// tsSplitWinDivertBatch splits a contiguous buffer returned by WinDivertRecvEx
 +// into individual IPv4 or IPv6 packets with strict bounds checks.
-+func tsSplitWinDivertBatch(buf []byte, isV6 bool, fn func(pkt []byte)) {
++func tsSplitWinDivertBatch(buf []byte, isV6 bool, fn func(idx int, pkt []byte)) {
++	tsSplitWinDivertBatchCount(buf, isV6, 0, fn)
++}
++
++// tsSplitWinDivertBatchCount splits a WinDivert batch buffer into individual
++// packets and repairs a trailing IPv4 RSC/offload frame whose TotalLength field
++// was left zeroed (when pktCount > 0 and all preceding packets parsed cleanly).
++func tsSplitWinDivertBatchCount(buf []byte, isV6 bool, pktCount int, fn func(idx int, pkt []byte)) {
++	idx := 0
 +	for len(buf) > 0 {
 +		if len(buf) < tsFakeTCPIPv4HdrLen {
 +			return
@@ -10811,6 +11270,13 @@ index 0000000..63a97d4
 +				return
 +			}
 +			n = int(binary.BigEndian.Uint16(buf[2:4]))
++			if n == 0 && pktCount > 0 && idx == pktCount-1 && !isV6 && len(buf) >= ihl+tsFakeTCPHdrLen && len(buf) <= 0xFFFF {
++				pkt := make([]byte, len(buf))
++				copy(pkt, buf)
++				binary.BigEndian.PutUint16(pkt[2:4], uint16(len(pkt)))
++				fn(idx, pkt)
++				return
++			}
 +			if n < ihl || n > len(buf) {
 +				return
 +			}
@@ -10820,30 +11286,13 @@ index 0000000..63a97d4
 +		pkt := buf[:n]
 +		buf = buf[n:]
 +		if (ver == 6) == isV6 {
-+			fn(pkt)
++			fn(idx, pkt)
 +		}
++		idx++
 +	}
 +}
 +
-+// tsSplitWinDivertBatchCount wraps tsSplitWinDivertBatch and repairs single
-+// IPv4 RSC/offload frames whose TotalLength field was left zeroed.
-+func tsSplitWinDivertBatchCount(buf []byte, isV6 bool, pktCount int, fn func(pkt []byte)) {
-+	if pktCount == 1 && !isV6 && len(buf) >= tsFakeTCPIPv4HdrLen && buf[0]>>4 == 4 {
-+		if binary.BigEndian.Uint16(buf[2:4]) == 0 {
-+			ihl := int(buf[0]&0x0F) * 4
-+			if ihl >= tsFakeTCPIPv4HdrLen && len(buf) >= ihl+tsFakeTCPHdrLen && len(buf) <= 0xFFFF {
-+				pkt := make([]byte, len(buf))
-+				copy(pkt, buf)
-+				binary.BigEndian.PutUint16(pkt[2:4], uint16(len(pkt)))
-+				fn(pkt)
-+				return
-+			}
-+		}
-+	}
-+	tsSplitWinDivertBatch(buf, isV6, fn)
-+}
-+
-+func (s *tsFakeTCPWinSock) handleRaw(raw []byte) {
++func (s *tsFakeTCPWinSock) handleRaw(raw []byte, csumValid bool) {
 +	if s.isV6 {
 +		srcIP, _, seg, _, err := tsParseFakeTCPPacketV6FullNoCsum(raw)
 +		if err != nil || seg.dstPort != s.localPort || seg.srcPort != s.peer.Port() {
@@ -10854,7 +11303,7 @@ index 0000000..63a97d4
 +		}
 +		cp := make([]byte, len(raw))
 +		copy(cp, raw)
-+		s.onPacket(cp)
++		s.onPacket(cp, csumValid)
 +		return
 +	}
 +	seg, _, err := tsParseFakeTCPPacketV4NoCsum(raw)
@@ -10866,7 +11315,7 @@ index 0000000..63a97d4
 +	}
 +	cp := make([]byte, len(raw))
 +	copy(cp, raw)
-+	s.onPacket(cp)
++	s.onPacket(cp, csumValid)
 +}
 +
 +func (s *tsFakeTCPWinSock) readLoop() {
@@ -10912,7 +11361,10 @@ index 0000000..63a97d4
 +				n = uint32(len(batch.buf))
 +			}
 +			pktCount := int(addrBytes / uint32(unsafe.Sizeof(addrs[0])))
-+			tsSplitWinDivertBatchCount(batch.buf[:n], s.isV6, pktCount, s.handleRaw)
++			tsSplitWinDivertBatchCount(batch.buf[:n], s.isV6, pktCount, func(idx int, pkt []byte) {
++				csumValid := idx < pktCount && addrs[idx].bits&tsDivertTCPChecksum != 0
++				s.handleRaw(pkt, csumValid)
++			})
 +			tsWinDivertBatchPool.Put(batch)
 +		}
 +	}
@@ -10938,8 +11390,22 @@ index 0000000..63a97d4
 +			}
 +			return
 +		}
-+		tsSplitWinDivertBatchCount(buf[:n], s.isV6, 1, s.handleRaw)
++		csumValid := addr.bits&tsDivertTCPChecksum != 0
++		tsSplitWinDivertBatchCount(buf[:n], s.isV6, 1, func(_ int, pkt []byte) {
++			s.handleRaw(pkt, csumValid)
++		})
 +	}
++}
++
++func (s *tsFakeTCPWinSock) sendBits() uint32 {
++	bits := uint32(tsDivertOutbound | tsDivertIPChecksum | tsDivertTCPChecksum)
++	if s.isV6 {
++		bits = tsDivertOutbound | tsDivertIPv6 | tsDivertTCPChecksum
++	}
++	if s.peer.Addr().Unmap().IsLoopback() {
++		bits |= tsDivertLoopback
++	}
++	return bits
 +}
 +
 +func (s *tsFakeTCPWinSock) send(pkt []byte) error {
@@ -10950,11 +11416,7 @@ index 0000000..63a97d4
 +		return net.ErrClosed
 +	default:
 +	}
-+	bits := uint32(tsDivertOutbound | tsDivertIPChecksum | tsDivertTCPChecksum)
-+	if s.isV6 {
-+		bits = tsDivertOutbound | tsDivertIPv6 | tsDivertTCPChecksum
-+	}
-+	addr := tsWinDivertAddr{bits: bits}
++	addr := tsWinDivertAddr{bits: s.sendBits()}
 +	if ok, _, callErr := s.procs.send.Call(
 +		s.h,
 +		uintptr(unsafe.Pointer(&pkt[0])),
@@ -10965,6 +11427,83 @@ index 0000000..63a97d4
 +		return fmt.Errorf("tsubasa faketcp: WinDivertSend: %w", callErr)
 +	}
 +	return nil
++}
++
++func (s *tsFakeTCPWinSock) sendBatch(pkts [][]byte) (int, error) {
++	if len(pkts) == 0 {
++		return 0, nil
++	}
++	if s.procs.sendEx == nil || len(pkts) == 1 {
++		sent := 0
++		for _, pkt := range pkts {
++			if err := s.send(pkt); err != nil {
++				return sent, err
++			}
++			sent++
++		}
++		return sent, nil
++	}
++	s.closeMu.RLock()
++	defer s.closeMu.RUnlock()
++	select {
++	case <-s.closed:
++		return 0, net.ErrClosed
++	default:
++	}
++	batch := tsWinDivertBatchPool.Get().(*tsWinDivertBatch)
++	defer tsWinDivertBatchPool.Put(batch)
++	bits := s.sendBits()
++	var addrs [tsFakeTCPWinBatchMax]tsWinDivertAddr
++	addrSize := uint32(unsafe.Sizeof(addrs[0]))
++	sent := 0
++	for sent < len(pkts) {
++		bufLen := 0
++		count := 0
++		for sent+count < len(pkts) && count < tsFakeTCPWinBatchMax {
++			p := pkts[sent+count]
++			if len(p) > tsFakeTCPWinBatchBufLen {
++				break
++			}
++			if bufLen+len(p) > tsFakeTCPWinBatchBufLen {
++				break
++			}
++			copy(batch.buf[bufLen:], p)
++			bufLen += len(p)
++			addrs[count] = tsWinDivertAddr{bits: bits}
++			count++
++		}
++		if count == 0 {
++			p := pkts[sent]
++			addr := tsWinDivertAddr{bits: bits}
++			if ok, _, callErr := s.procs.send.Call(
++				s.h,
++				uintptr(unsafe.Pointer(&p[0])),
++				uintptr(len(p)),
++				0,
++				uintptr(unsafe.Pointer(&addr)),
++			); ok == 0 {
++				return sent, fmt.Errorf("tsubasa faketcp: WinDivertSend: %w", callErr)
++			}
++			sent++
++			continue
++		}
++		var sentBytes uint32
++		ok, _, callErr := s.procs.sendEx.Call(
++			s.h,
++			uintptr(unsafe.Pointer(&batch.buf[0])),
++			uintptr(bufLen),
++			uintptr(unsafe.Pointer(&sentBytes)),
++			0,
++			uintptr(unsafe.Pointer(&addrs[0])),
++			uintptr(uint32(count)*addrSize),
++			0,
++		)
++		if ok == 0 {
++			return sent, fmt.Errorf("tsubasa faketcp: WinDivertSendEx: %w", callErr)
++		}
++		sent += count
++	}
++	return sent, nil
 +}
 +
 +func (s *tsFakeTCPWinSock) close() {
@@ -11044,7 +11583,11 @@ index 0000000..63a97d4
 +	}
 +	p.mu.Unlock()
 +
-+	localPort, err := tsWinReservePort(p.isV6, p.portRng)
++	var avoidPort uint16
++	if peerIP.IsLoopback() {
++		avoidPort = ap.Port()
++	}
++	localPort, heldSock, err := tsWinReservePortWithBind(p.localIP, p.isV6, p.portRng, avoidPort)
 +	if err != nil {
 +		return nil, err
 +	}
@@ -11064,6 +11607,7 @@ index 0000000..63a97d4
 +		pool:         p,
 +		ep:           ep,
 +		localPort:    localPort,
++		heldSock:     heldSock,
 +		peer:         ap,
 +		peerAddr:     net.UDPAddrFromAddrPort(ap),
 +		recvCh:       make(chan tsFakeTCPWinItem, tsFakeTCPWinRecvChSize),
@@ -11072,11 +11616,17 @@ index 0000000..63a97d4
 +		releaseRoute: releaseConnRoute,
 +	}
 +	s, err := openTSFakeTCPWinSock(p.isV6, ap, localPort, c.onPacket, func() {
++		if heldSock != syscall.InvalidHandle {
++			_ = syscall.Closesocket(heldSock)
++		}
 +		tsWinReleasePort(p.isV6, localPort)
 +	})
 +	if err != nil {
 +		if releaseConnRoute != nil {
 +			releaseConnRoute()
++		}
++		if heldSock != syscall.InvalidHandle {
++			_ = syscall.Closesocket(heldSock)
 +		}
 +		tsWinReleasePort(p.isV6, localPort)
 +		return nil, err
@@ -11152,6 +11702,7 @@ index 0000000..63a97d4
 +	s            *tsFakeTCPWinSock
 +	ep           *tsFakeTCPEndpoint
 +	localPort    uint16
++	heldSock     syscall.Handle
 +	peer         netip.AddrPort
 +	peerAddr     *net.UDPAddr
 +	recvCh       chan tsFakeTCPWinItem
@@ -11161,8 +11712,8 @@ index 0000000..63a97d4
 +	releaseRoute func()
 +}
 +
-+func (c *tsFakeTCPWinClientConn) onPacket(raw []byte) {
-+	send, deliver := c.ep.OnPacket(raw)
++func (c *tsFakeTCPWinClientConn) onPacket(raw []byte, csumValid bool) {
++	send, deliver := c.ep.OnPacketTrusted(raw, csumValid)
 +	for _, pkt := range send {
 +		_ = c.s.send(pkt)
 +	}
@@ -11254,31 +11805,33 @@ index 0000000..63a97d4
 +		return 0, net.ErrClosed
 +	default:
 +	}
-+	bp := tsWinDivertSendPool.Get().(*[]byte)
-+	defer func() {
-+		*bp = (*bp)[:0]
-+		tsWinDivertSendPool.Put(bp)
-+	}()
-+	sent := 0
++	pkts := make([][]byte, 0, len(items))
 +	for _, it := range items {
 +		if len(it.data) > tsFakeTCPMaxPayload {
-+			return sent, fmt.Errorf("tsubasa faketcp: datagram %d exceeds max payload %d", len(it.data), tsFakeTCPMaxPayload)
-+		}
-+		// Keep PSH|ACK on every segment sent individually via WinDivertSend.
-+		pkt := c.ep.sealInto((*bp)[:0], it.data, false)
-+		if pkt == nil {
-+			if c.ep.isClosed() {
-+				return sent, net.ErrClosed
++			if len(pkts) > 0 {
++				sent, _ := c.s.sendBatch(pkts)
++				return sent, fmt.Errorf("tsubasa faketcp: datagram %d exceeds max payload %d", len(it.data), tsFakeTCPMaxPayload)
 +			}
-+			return sent, errors.New("tsubasa faketcp: not established")
++			return 0, fmt.Errorf("tsubasa faketcp: datagram %d exceeds max payload %d", len(it.data), tsFakeTCPMaxPayload)
 +		}
-+		*bp = pkt
-+		if err := c.s.send(pkt); err != nil {
-+			return sent, err
++		// Keep PSH|ACK on every segment injected via WinDivert.
++		pkt := c.ep.sealInto(nil, it.data, false)
++		if pkt == nil {
++			if len(pkts) > 0 {
++				sent, _ := c.s.sendBatch(pkts)
++				if c.ep.isClosed() {
++					return sent, net.ErrClosed
++				}
++				return sent, errors.New("tsubasa faketcp: not established")
++			}
++			if c.ep.isClosed() {
++				return 0, net.ErrClosed
++			}
++			return 0, errors.New("tsubasa faketcp: not established")
 +		}
-+		sent++
++		pkts = append(pkts, pkt)
 +	}
-+	return sent, nil
++	return c.s.sendBatch(pkts)
 +}
 +
 +func (c *tsFakeTCPWinClientConn) closeNoRST() {
@@ -11395,23 +11948,57 @@ index 0000000..63a97d4
 +}
 +
 +// NewFakeTCPDialer returns a lazy single-path FakeTCP dialer for faketcp-auto.
-+func NewFakeTCPDialer(ports, iface string, _ int) (func(net.Addr) (net.PacketConn, error), func() error) {
++func NewFakeTCPDialer(ports, iface string, mark int) (func(net.Addr) (net.PacketConn, error), func() error) {
++	return NewFakeTCPDialerWithResolver(ports, func(net.Addr) (string, int) {
++		return iface, mark
++	})
++}
++
++// NewFakeTCPDialerWithResolver returns a lazy single-path FakeTCP dialer that
++// re-evaluates the outbound interface and local IP on each dial, replacing the
++// cached pool when the egress interface or source IP changes.
++func NewFakeTCPDialerWithResolver(ports string, resolve func(net.Addr) (string, int)) (func(net.Addr) (net.PacketConn, error), func() error) {
 +	var (
-+		mu   sync.Mutex
-+		pool *tsFakeTCPWinClientPool
-+		done bool
++		mu        sync.Mutex
++		pool      *tsFakeTCPWinClientPool
++		poolIface string
++		retired   []*tsFakeTCPWinClientPool
++		done      bool
 +	)
 +	dial := func(remote net.Addr) (net.PacketConn, error) {
 +		tsGoFirst()
++		curIface := ""
++		if resolve != nil {
++			curIface, _ = resolve(remote)
++		}
++		curIP, ipErr := tsFakeTCPPickWinLocalIP(remote, curIface)
 +		mu.Lock()
 +		if done {
 +			mu.Unlock()
 +			return nil, net.ErrClosed
 +		}
 +		p := pool
++		needNew := p == nil
++		var toClose *tsFakeTCPWinClientPool
++		if p != nil && (curIface != poolIface || (ipErr == nil && curIP.IsValid() && curIP != p.localIP)) {
++			p.mu.Lock()
++			empty := len(p.conns) == 0
++			p.mu.Unlock()
++			if empty {
++				toClose = p
++			} else {
++				retired = append(retired, p)
++			}
++			pool = nil
++			p = nil
++			needNew = true
++		}
 +		mu.Unlock()
-+		if p == nil {
-+			np, err := newTSFakeTCPWinClientPool(remote, ports, iface)
++		if toClose != nil {
++			_ = toClose.Close()
++		}
++		if needNew {
++			np, err := newTSFakeTCPWinClientPool(remote, ports, curIface)
 +			if err != nil {
 +				return nil, err
 +			}
@@ -11421,12 +12008,16 @@ index 0000000..63a97d4
 +				_ = np.Close()
 +				return nil, net.ErrClosed
 +			}
-+			if pool != nil {
++			if pool != nil && poolIface == curIface && pool.localIP == np.localIP {
 +				p = pool
 +				mu.Unlock()
 +				_ = np.Close()
 +			} else {
++				if pool != nil {
++					retired = append(retired, pool)
++				}
 +				pool = np
++				poolIface = curIface
 +				p = np
 +				mu.Unlock()
 +			}
@@ -11438,11 +12029,19 @@ index 0000000..63a97d4
 +		done = true
 +		p := pool
 +		pool = nil
++		old := retired
++		retired = nil
 +		mu.Unlock()
++		var err error
 +		if p != nil {
-+			return p.Close()
++			err = p.Close()
 +		}
-+		return nil
++		for _, rp := range old {
++			if e := rp.Close(); e != nil && err == nil {
++				err = e
++			}
++		}
++		return err
 +	}
 +	return dial, closeFn
 +}
@@ -11458,10 +12057,10 @@ index 0000000..63a97d4
 +}
 diff --git a/transport/hysteria/tsubasa/faketcp_windows_312_test.go b/transport/hysteria/tsubasa/faketcp_windows_312_test.go
 new file mode 100644
-index 0000000..3e3a2fe
+index 0000000..cda34c4
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/faketcp_windows_312_test.go
-@@ -0,0 +1,310 @@
+@@ -0,0 +1,363 @@
 +//go:build windows
 +
 +package tsubasa
@@ -11469,9 +12068,11 @@ index 0000000..3e3a2fe
 +import (
 +	"bytes"
 +	"encoding/binary"
++	"errors"
 +	"net"
 +	"net/netip"
 +	"sync"
++	"syscall"
 +	"testing"
 +	"unsafe"
 +)
@@ -11504,7 +12105,7 @@ index 0000000..3e3a2fe
 +
 +	collect := func(buf []byte, isV6 bool) [][]byte {
 +		var out [][]byte
-+		tsSplitWinDivertBatch(buf, isV6, func(pkt []byte) {
++		tsSplitWinDivertBatch(buf, isV6, func(_ int, pkt []byte) {
 +			cp := make([]byte, len(pkt))
 +			copy(cp, pkt)
 +			out = append(out, cp)
@@ -11620,7 +12221,7 @@ index 0000000..3e3a2fe
 +	v4Zero[3] = 0
 +
 +	var got [][]byte
-+	tsSplitWinDivertBatchCount(v4Zero, false, 1, func(pkt []byte) {
++	tsSplitWinDivertBatchCount(v4Zero, false, 1, func(_ int, pkt []byte) {
 +		cp := make([]byte, len(pkt))
 +		copy(cp, pkt)
 +		got = append(got, cp)
@@ -11629,14 +12230,65 @@ index 0000000..3e3a2fe
 +		t.Fatalf("single-packet RSC zeroed TotalLength not repaired: got %d pkts", len(got))
 +	}
 +
-+	// pktCount != 1 must remain strict and drop zeroed TotalLength.
++	// Mid-batch zeroed TotalLength (idx=0 < pktCount-1) must be rejected.
 +	got = nil
-+	tsSplitWinDivertBatchCount(v4Zero, false, 2, func(pkt []byte) {
++	tsSplitWinDivertBatchCount(v4Zero, false, 2, func(_ int, pkt []byte) {
 +		got = append(got, pkt)
 +	})
 +	if len(got) != 0 {
-+		t.Fatalf("multi-packet batch with zeroed TotalLength must be rejected, got %d", len(got))
++		t.Fatalf("mid-batch zeroed TotalLength must be rejected, got %d", len(got))
 +	}
++
++	// Trailing zeroed TotalLength (idx=1 == pktCount-1) must be repaired while preserving pkt[0].
++	v4First := makeTestIPv4Pkt(bytes.Repeat([]byte{0x3C}, 24))
++	multi := append(append([]byte(nil), v4First...), v4Zero...)
++	got = nil
++	var idxs []int
++	tsSplitWinDivertBatchCount(multi, false, 2, func(idx int, pkt []byte) {
++		idxs = append(idxs, idx)
++		cp := make([]byte, len(pkt))
++		copy(cp, pkt)
++		got = append(got, cp)
++	})
++	if len(got) != 2 || idxs[0] != 0 || idxs[1] != 1 {
++		t.Fatalf("multi-packet trailing RSC repair failed: len=%d idxs=%v", len(got), idxs)
++	}
++	if !bytes.Equal(got[0], v4First) || !bytes.Equal(got[1], v4) {
++		t.Fatalf("multi-packet trailing RSC repair payload mismatch")
++	}
++}
++
++func TestWinHoldPortExclusivity(t *testing.T) {
++	lo := netip.MustParseAddr("127.0.0.1")
++	var (
++		port uint16
++		h1   syscall.Handle
++		err  error
++	)
++	for cand := uint16(45200); cand < 45264; cand++ {
++		h1, err = tsWinHoldPort(lo, false, cand)
++		if err == nil {
++			port = cand
++			break
++		}
++	}
++	if port == 0 {
++		t.Fatalf("could not bind any test port on 127.0.0.1: %v", err)
++	}
++	if h2, err2 := tsWinHoldPort(lo, false, port); err2 == nil {
++		_ = syscall.Closesocket(h2)
++		_ = syscall.Closesocket(h1)
++		t.Fatalf("expected duplicate bind on 127.0.0.1:%d to fail", port)
++	} else if !errors.Is(err2, tsWinErrAddrInUse) {
++		_ = syscall.Closesocket(h1)
++		t.Fatalf("expected WSAEADDRINUSE on duplicate bind, got %v", err2)
++	}
++	_ = syscall.Closesocket(h1)
++	h3, err3 := tsWinHoldPort(lo, false, port)
++	if err3 != nil {
++		t.Fatalf("expected port %d reusable after close, got %v", port, err3)
++	}
++	_ = syscall.Closesocket(h3)
 +}
 +
 +func TestWinPortReservationAndDefaultRange(t *testing.T) {
