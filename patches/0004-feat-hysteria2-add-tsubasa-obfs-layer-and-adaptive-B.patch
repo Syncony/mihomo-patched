@@ -1,4 +1,4 @@
-From f4ca8aad6d9d758cb3687a0dbe21ad0482ccfa77 Mon Sep 17 00:00:00 2001
+From 7aaddf2d46b2054199bfd2e2a8430a334076e238 Mon Sep 17 00:00:00 2001
 From: Syncony <110027245+Syncony@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 11:51:40 +0800
 Subject: [PATCH] feat(hysteria2): add tsubasa obfs layer and adaptive
@@ -14,26 +14,26 @@ Subject: [PATCH] feat(hysteria2): add tsubasa obfs layer and adaptive
  transport/hysteria/tsubasa/autowire.go        |  268 +
  transport/hysteria/tsubasa/batch_linux.go     |  126 +
  transport/hysteria/tsubasa/batch_other.go     |   24 +
- transport/hysteria/tsubasa/conn.go            | 4599 +++++++++++++++++
- transport/hysteria/tsubasa/faketcp.go         | 1032 ++++
+ transport/hysteria/tsubasa/conn.go            | 4648 +++++++++++++++++
+ transport/hysteria/tsubasa/faketcp.go         | 1093 ++++
  transport/hysteria/tsubasa/faketcp_batch.go   |  349 ++
  transport/hysteria/tsubasa/faketcp_fw.go      |  206 +
- transport/hysteria/tsubasa/faketcp_linux.go   | 1676 ++++++
+ transport/hysteria/tsubasa/faketcp_linux.go   | 1757 +++++++
  .../hysteria/tsubasa/faketcp_linux_test.go    |   44 +
  transport/hysteria/tsubasa/faketcp_other.go   |   38 +
  .../hysteria/tsubasa/faketcp_pieces_linux.go  |  322 ++
- transport/hysteria/tsubasa/faketcp_test.go    |  997 ++++
+ transport/hysteria/tsubasa/faketcp_test.go    | 1069 ++++
  transport/hysteria/tsubasa/faketcp_track.go   |  102 +
  .../hysteria/tsubasa/faketcp_track_linux.go   |   30 +
  .../hysteria/tsubasa/faketcp_track_other.go   |    7 +
  transport/hysteria/tsubasa/faketcp_windows.go | 1460 ++++++
  .../tsubasa/faketcp_windows_312_test.go       |  363 ++
- transport/hysteria/tsubasa/fec.go             | 1120 ++++
+ transport/hysteria/tsubasa/fec.go             | 1113 ++++
  transport/hysteria/tsubasa/fec_kernel.go      |   46 +
  .../hysteria/tsubasa/fec_kernel_amd64.go      |  259 +
  transport/hysteria/tsubasa/fec_kernel_amd64.s |  249 +
- .../hysteria/tsubasa/fec_kernel_arm64.go      |   46 +
- transport/hysteria/tsubasa/fec_kernel_arm64.s |  150 +
+ .../hysteria/tsubasa/fec_kernel_arm64.go      |  117 +
+ transport/hysteria/tsubasa/fec_kernel_arm64.s |  221 +
  .../hysteria/tsubasa/fec_kernel_other.go      |    9 +
  .../hysteria/tsubasa/fec_kernel_ssse3_amd64.s |   76 +
  transport/hysteria/tsubasa/fec_sum256_amd64.s |  788 +++
@@ -41,17 +41,17 @@ Subject: [PATCH] feat(hysteria2): add tsubasa obfs layer and adaptive
  transport/hysteria/tsubasa/first_other.go     |    6 +
  transport/hysteria/tsubasa/first_windows.go   |   37 +
  transport/hysteria/tsubasa/lengths.go         |  210 +
- transport/hysteria/tsubasa/proto.go           | 1407 +++++
+ transport/hysteria/tsubasa/proto.go           | 1436 +++++
  .../hysteria/tsubasa/tsubasa_312_test.go      |  739 +++
- transport/hysteria/tsubasa/tsubasa_test.go    | 2569 +++++++++
+ transport/hysteria/tsubasa/tsubasa_test.go    | 2623 ++++++++++
  transport/tuic/common/congestion.go           |   12 +-
  transport/tuic/congestion_v2/bbr_312_test.go  |  142 +
  transport/tuic/congestion_v2/bbr_sender.go    | 1327 ++++-
  .../tuic/congestion_v2/bbr_sender_test.go     |  549 ++
- transport/tuic/congestion_v2/brutal.go        |  215 +-
+ transport/tuic/congestion_v2/brutal.go        |  240 +-
  transport/tuic/congestion_v2/chance.go        |   75 +
  transport/tuic/congestion_v2/path_memory.go   |  179 +
- 46 files changed, 24312 insertions(+), 130 deletions(-)
+ 46 files changed, 24818 insertions(+), 130 deletions(-)
  create mode 100644 adapter/outbound/hysteria2_test.go
  create mode 100644 transport/hysteria/tsubasa/autowire.go
  create mode 100644 transport/hysteria/tsubasa/batch_linux.go
@@ -1117,10 +1117,10 @@ index 0000000..b355f97
 +func (r *tsBatchReader) item(i int) ([]byte, net.Addr) { return nil, nil }
 diff --git a/transport/hysteria/tsubasa/conn.go b/transport/hysteria/tsubasa/conn.go
 new file mode 100644
-index 0000000..64bc0e2
+index 0000000..ad2ca23
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/conn.go
-@@ -0,0 +1,4599 @@
+@@ -0,0 +1,4648 @@
 +package tsubasa
 +
 +import (
@@ -1436,9 +1436,10 @@ index 0000000..64bc0e2
 +	fecGen      int
 +	fecMin      int
 +	fecTarget   float64
-+	baseMaxWire int
-+	maxWire     int
-+	ftcpMaxWire int
++	baseMaxWire    int
++	maxWire        int
++	ftcpMaxWire    int
++	peerMSSMaxWire atomic.Int64
 +
 +	winMu sync.RWMutex
 +	win   tsWindow
@@ -1769,12 +1770,43 @@ index 0000000..64bc0e2
 +	s.winMu.Unlock()
 +}
 +
++func (s *tsSession) clampFakeTCPMSS(mss int) {
++	if mss < 536 {
++		return
++	}
++	limit := mss - tsFakeTCPRecordHdrLen
++	if limit < 512 {
++		limit = 512
++	}
++	for {
++		cur := s.peerMSSMaxWire.Load()
++		if cur > 0 && int64(limit) >= cur {
++			return
++		}
++		if s.peerMSSMaxWire.CompareAndSwap(cur, int64(limit)) {
++			return
++		}
++	}
++}
++
++func tsCanonUDPAddr(addr net.Addr) net.Addr {
++	if pa, ok := addr.(tsFakeTCPPeerAddr); ok {
++		return net.UDPAddrFromAddrPort(pa.src)
++	}
++	return addr
++}
++
 +func (s *tsSession) getWindow() (tsWindow, int) {
 +	s.winMu.RLock()
 +	w, mw := s.win, s.maxWire
 +	s.winMu.RUnlock()
-+	if s.activeFakeTCP.Load() && s.ftcpMaxWire >= 512 && mw > s.ftcpMaxWire {
-+		mw = s.ftcpMaxWire
++	if s.activeFakeTCP.Load() {
++		if s.ftcpMaxWire >= 512 && mw > s.ftcpMaxWire {
++			mw = s.ftcpMaxWire
++		}
++		if pm := int(s.peerMSSMaxWire.Load()); pm >= 512 && mw > pm {
++			mw = pm
++		}
 +	}
 +	return w, mw
 +}
@@ -1927,7 +1959,7 @@ index 0000000..64bc0e2
 +			ps.unackedSince.Store(ns)
 +		}
 +	}
-+	wire := s.crypto.seal(plain, nil)
++	wire := s.crypto.seal(plain, nil, s.isClient)
 +	putTsBuf(&tsPlainPool, plainPtr)
 +	return wire
 +}
@@ -3010,7 +3042,7 @@ index 0000000..64bc0e2
 +	if !s.isClient {
 +		s.addrMu.Lock()
 +		if s.canonAddr == nil {
-+			s.canonAddr = srcAddr
++			s.canonAddr = tsCanonUDPAddr(srcAddr)
 +		}
 +		s.pathAddrs[path] = srcAddr
 +		s.addrMu.Unlock()
@@ -3751,6 +3783,11 @@ index 0000000..64bc0e2
 +func (c *tsClientPacketConn) readLoop(path uint8, conn net.PacketConn) {
 +	br := newTsBatchReader(conn)
 +	isFT := IsFakeTCPPacketConn(conn)
++	if isFT {
++		if mp, ok := conn.(interface{ PeerMSS() int }); ok {
++			c.sess.clampFakeTCPMSS(mp.PeerMSS())
++		}
++	}
 +	var buf []byte
 +	if br == nil {
 +		if isFT {
@@ -3763,7 +3800,7 @@ index 0000000..64bc0e2
 +	consecErr := 0
 +	backoff := time.Millisecond
 +	deliverOne := func(raw []byte) (opened bool, alive bool) {
-+		plain, ok := c.sess.crypto.open(raw, decBuf)
++		plain, ok := c.sess.crypto.open(raw, decBuf, false)
 +		if !ok {
 +			return false, true
 +		}
@@ -5299,7 +5336,13 @@ index 0000000..64bc0e2
 +		}
 +		sent := 0
 +		if len(b) >= 2 && idx < len(s.batches) && s.batches[idx] != nil {
-+			bt := make([]tsBatchTarget, len(b))
++			var btBuf [32]tsBatchTarget
++			var bt []tsBatchTarget
++			if len(b) <= len(btBuf) {
++				bt = btBuf[:len(b)]
++			} else {
++				bt = make([]tsBatchTarget, len(b))
++			}
 +			for i, it := range b {
 +				bt[i] = tsBatchTarget{wire: it.wire, addr: it.addr}
 +			}
@@ -5357,7 +5400,7 @@ index 0000000..64bc0e2
 +	decBuf := make([]byte, 4096)
 +	backoff := time.Millisecond
 +	deliverOne := func(raw []byte, srcAddr net.Addr) (opened bool, alive bool) {
-+		plain, ok := s.crypto.open(raw, decBuf)
++		plain, ok := s.crypto.open(raw, decBuf, true)
 +		if !ok || len(plain) < tsFrameHdrLen {
 +			return false, true
 +		}
@@ -5370,6 +5413,7 @@ index 0000000..64bc0e2
 +		if sid == 0 {
 +			return false, true
 +		}
++		canonSrc := tsCanonUDPAddr(srcAddr)
 +		s.mu.RLock()
 +		sess := s.sessions[sid]
 +		s.mu.RUnlock()
@@ -5392,14 +5436,19 @@ index 0000000..64bc0e2
 +				if len(s.ports) > 0 {
 +					sess.serverPorts.Store(s.ports)
 +				}
-+				sess.canonAddr = srcAddr
++				sess.canonAddr = canonSrc
 +				s.sessions[sid] = sess
-+				s.byCanon[srcAddr.String()] = sess
++				s.byCanon[canonSrc.String()] = sess
 +			}
 +			s.mu.Unlock()
 +		}
 +
 +		sess.setPathSock(path, sockIdx, isFT)
++		if isFT {
++			if mp, ok := conn.(interface{ PeerMSS(net.Addr) int }); ok {
++				sess.clampFakeTCPMSS(mp.PeerMSS(srcAddr))
++			}
++		}
 +		pkts := sess.handleDecoded(plain, srcAddr, func(p uint8, wire []byte) {
 +			s.sendSessionPath(sess, p, wire)
 +		})
@@ -5722,10 +5771,10 @@ index 0000000..64bc0e2
 +}
 diff --git a/transport/hysteria/tsubasa/faketcp.go b/transport/hysteria/tsubasa/faketcp.go
 new file mode 100644
-index 0000000..d40f78b
+index 0000000..fd90cc4
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/faketcp.go
-@@ -0,0 +1,1032 @@
+@@ -0,0 +1,1093 @@
 +package tsubasa
 +
 +import (
@@ -5739,6 +5788,7 @@ index 0000000..d40f78b
 +	"strconv"
 +	"strings"
 +	"sync"
++	"time"
 +)
 +
 +const (
@@ -5759,8 +5809,13 @@ index 0000000..d40f78b
 +	tsFakeTCPMaxPayload = 0xFFFF - tsFakeTCPIPv4HdrLen - tsFakeTCPHdrLen
 +	tsFakeTCPFarAhead   = 1 << 20
 +
-+	tsFakeTCPMSS            = 1460
-+	tsFakeTCPSYNWindow      = 64240
++	tsFakeTCPMSSV4           = 1460
++	tsFakeTCPMSSV6           = 1440
++	tsFakeTCPSYNWindowV4     = 64240
++	tsFakeTCPSYNWindowV6     = 64800
++	tsFakeTCPMSS             = tsFakeTCPMSSV4
++	tsFakeTCPSYNWindow       = tsFakeTCPSYNWindowV4
++	tsFakeTCPChallengeAckGap = 20 * time.Millisecond
 +	tsFakeTCPDialerTTL      = 128
 +	tsFakeTCPDialerScale    = 8
 +	tsFakeTCPDialerWindow   = 262656
@@ -5929,9 +5984,36 @@ index 0000000..d40f78b
 +	return out, nil
 +}
 +
++type tsFakeTCPPeerKey struct {
++	src     netip.AddrPort
++	dstPort uint16
++}
++
++type tsFakeTCPPeerAddr struct {
++	src     netip.AddrPort
++	dstPort uint16
++}
++
++func (a tsFakeTCPPeerAddr) Network() string { return "udp" }
++func (a tsFakeTCPPeerAddr) String() string  { return a.src.String() }
++
++func tsFakeTCPAddrKey(addr net.Addr, defaultDstPort uint16) (tsFakeTCPPeerKey, bool) {
++	if pa, ok := addr.(tsFakeTCPPeerAddr); ok {
++		return tsFakeTCPPeerKey{src: pa.src, dstPort: pa.dstPort}, pa.src.IsValid()
++	}
++	ap, ok := tsAddrToNetip(addr)
++	if !ok {
++		return tsFakeTCPPeerKey{}, false
++	}
++	return tsFakeTCPPeerKey{src: ap, dstPort: defaultDstPort}, true
++}
++
 +func tsAddrToNetip(addr net.Addr) (netip.AddrPort, bool) {
 +	if addr == nil {
 +		return netip.AddrPort{}, false
++	}
++	if pa, ok := addr.(tsFakeTCPPeerAddr); ok {
++		return pa.src, pa.src.IsValid()
 +	}
 +	if ua, ok := addr.(*net.UDPAddr); ok && ua != nil {
 +		ap := ua.AddrPort()
@@ -6381,6 +6463,7 @@ index 0000000..d40f78b
 +)
 +
 +type tsFakeTCPOffer struct {
++	mss   uint16
 +	scale int8
 +	sack  bool
 +	ts    bool
@@ -6402,6 +6485,8 @@ index 0000000..d40f78b
 +		}
 +		n := int(opts[i+1])
 +		switch {
++		case kind == 2 && n == 4:
++			o.mss = binary.BigEndian.Uint16(opts[i+2 : i+4])
 +		case kind == 3 && n == 3:
 +			sc := int8(opts[i+2])
 +			if sc > 14 {
@@ -6437,12 +6522,13 @@ index 0000000..d40f78b
 +	peerSYNSeq uint32
 +	hasPeerSYN bool
 +
-+	peer   tsFakeTCPOffer
-+	win      uint32
-+	unread   uint32
-+	tuned    uint32
-+	ipID     uint16
-+	loosened bool
++	peer          tsFakeTCPOffer
++	win           uint32
++	unread        uint32
++	tuned         uint32
++	ipID          uint16
++	loosened      bool
++	lastChallenge time.Time
 +}
 +
 +func newTSFakeTCPEndpointV4(localIP [4]byte, localPort uint16, remoteIP [4]byte, remotePort uint16, isn uint32, isServer bool) *tsFakeTCPEndpoint {
@@ -6490,10 +6576,14 @@ index 0000000..d40f78b
 +}
 +
 +func (e *tsFakeTCPEndpoint) synOptions() []byte {
-+	if !e.isServer {
-+		return []byte{2, 4, tsFakeTCPMSS >> 8, tsFakeTCPMSS & 0xFF, 1, 3, 3, tsFakeTCPDialerScale, 1, 1, 4, 2}
++	mss := uint16(tsFakeTCPMSSV4)
++	if e.isV6 {
++		mss = tsFakeTCPMSSV6
 +	}
-+	o := []byte{2, 4, tsFakeTCPMSS >> 8, tsFakeTCPMSS & 0xFF}
++	if !e.isServer {
++		return []byte{2, 4, byte(mss >> 8), byte(mss & 0xFF), 1, 3, 3, tsFakeTCPDialerScale, 1, 1, 4, 2}
++	}
++	o := []byte{2, 4, byte(mss >> 8), byte(mss & 0xFF)}
 +	if e.peer.sack {
 +		o = append(o, 1, 1, 4, 2)
 +	}
@@ -6501,6 +6591,12 @@ index 0000000..d40f78b
 +		o = append(o, 1, 3, 3, tsFakeTCPListenerScale)
 +	}
 +	return o
++}
++
++func (e *tsFakeTCPEndpoint) PeerMSS() int {
++	e.mu.Lock()
++	defer e.mu.Unlock()
++	return int(e.peer.mss)
 +}
 +
 +func (e *tsFakeTCPEndpoint) scale() uint8 {
@@ -6515,7 +6611,10 @@ index 0000000..d40f78b
 +
 +func (e *tsFakeTCPEndpoint) windowField(flags uint8) uint16 {
 +	if flags&tsFakeTCPFlagSYN != 0 {
-+		return tsFakeTCPSYNWindow
++		if e.isV6 {
++			return tsFakeTCPSYNWindowV6
++		}
++		return tsFakeTCPSYNWindowV4
 +	}
 +	if e.win == 0 {
 +		e.win = tsFakeTCPDialerWindow
@@ -6699,6 +6798,9 @@ index 0000000..d40f78b
 +		return [][]byte{synack}, nil
 +
 +	case !e.isServer && e.st == tsFTStateSynSent && s.flags&tsFakeTCPFlagSYN != 0 && s.flags&tsFakeTCPFlagACK != 0:
++		if s.ack != e.synSeq+1 {
++			return nil, nil
++		}
 +		e.peer = tsParseFakeTCPOffer(s.options)
 +		e.rcvSeq = s.seq + 1
 +		e.sndSeq = e.synSeq + 1
@@ -6708,6 +6810,9 @@ index 0000000..d40f78b
 +	}
 +
 +	if e.isServer && e.st == tsFTStateSynRcvd && s.flags&tsFakeTCPFlagACK != 0 {
++		if s.ack != e.synSeq+1 {
++			return nil, nil
++		}
 +		e.st = tsFTStateEstab
 +		e.noteEstablishedLocked()
 +	}
@@ -6747,6 +6852,11 @@ index 0000000..d40f78b
 +		case d == 0:
 +			e.st = tsFTStateClosed
 +		case d < win:
++			now := time.Now()
++			if !e.lastChallenge.IsZero() && now.Sub(e.lastChallenge) < tsFakeTCPChallengeAckGap {
++				return nil
++			}
++			e.lastChallenge = now
 +			return [][]byte{e.seg(tsFakeTCPFlagACK, nil)}
 +		}
 +	}
@@ -7327,10 +7437,10 @@ index 0000000..7a8ff43
 +}
 diff --git a/transport/hysteria/tsubasa/faketcp_linux.go b/transport/hysteria/tsubasa/faketcp_linux.go
 new file mode 100644
-index 0000000..4710714
+index 0000000..9ae66a2
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/faketcp_linux.go
-@@ -0,0 +1,1676 @@
+@@ -0,0 +1,1757 @@
 +//go:build linux && !386 && !s390x
 +
 +package tsubasa
@@ -7476,8 +7586,9 @@ index 0000000..4710714
 +}
 +
 +type tsFakeTCPRawItem struct {
-+	data []byte
-+	peer netip.AddrPort
++	data    []byte
++	peer    netip.AddrPort
++	dstPort uint16
 +}
 +
 +type tsFakeTCPRawSock struct {
@@ -7747,18 +7858,14 @@ index 0000000..4710714
 +			}
 +			srcIP := netip.AddrFrom16(sa6.Addr).Unmap()
 +			src := netip.AddrPortFrom(srcIP, seg.srcPort)
-+			cp := make([]byte, len(raw))
-+			copy(cp, raw)
-+			s.onPacket(src, [4]byte{}, seg, cp)
++			s.onPacket(src, [4]byte{}, seg, raw)
 +		} else {
 +			seg, err := tsParseFakeTCPPacketV4(raw)
 +			if err != nil || !s.hasPort(seg.dstPort) {
 +				continue
 +			}
 +			src := netip.AddrPortFrom(netip.AddrFrom4(seg.srcIP), seg.srcPort)
-+			cp := make([]byte, len(raw))
-+			copy(cp, raw)
-+			s.onPacket(src, seg.dstIP, seg, cp)
++			s.onPacket(src, seg.dstIP, seg, raw)
 +		}
 +	}
 +}
@@ -8105,6 +8212,10 @@ index 0000000..4710714
 +	closeOnce sync.Once
 +}
 +
++func (c *tsFakeTCPClientConn) PeerMSS() int {
++	return c.ep.PeerMSS()
++}
++
 +func (c *tsFakeTCPClientConn) releaseHold() {
 +	if c.rstRule != nil {
 +		_ = c.rstRule.Close()
@@ -8411,6 +8522,8 @@ index 0000000..4710714
 +
 +// --- Server FakeTCP listener (single-stack and dual-stack) ---
 +
++const tsFakeTCPPendingTTL = 15 * time.Second
++
 +type tsFakeTCPTrackedPeer struct {
 +	ep       *tsFakeTCPEndpoint
 +	lastSeen time.Time
@@ -8427,8 +8540,8 @@ index 0000000..4710714
 +	recvCh    chan tsFakeTCPRawItem
 +	readDL    *tsDeadlineState
 +	mu        sync.Mutex
-+	peers     map[netip.AddrPort]*tsFakeTCPTrackedPeer
-+	nextISN   uint32
++	peers     map[tsFakeTCPPeerKey]*tsFakeTCPTrackedPeer
++	pending   map[tsFakeTCPPeerKey]*tsFakeTCPTrackedPeer
 +	lastSweep time.Time
 +	closeOnce sync.Once
 +}
@@ -8443,8 +8556,8 @@ index 0000000..4710714
 +		firstPort: ports[0],
 +		recvCh:    make(chan tsFakeTCPRawItem, 4096),
 +		readDL:    newTsDeadlineState(),
-+		peers:     make(map[netip.AddrPort]*tsFakeTCPTrackedPeer),
-+		nextISN:   tsRandFakeTCPISN(),
++		peers:     make(map[tsFakeTCPPeerKey]*tsFakeTCPTrackedPeer),
++		pending:   make(map[tsFakeTCPPeerKey]*tsFakeTCPTrackedPeer),
 +	}
 +	if !isV6 && bindIP.IsValid() && bindIP.Is4() && !bindIP.IsUnspecified() {
 +		l.filterIP4 = true
@@ -8463,58 +8576,100 @@ index 0000000..4710714
 +	return l, nil
 +}
 +
-+func (l *tsFakeTCPListener) onPacket(src netip.AddrPort, dstIP4 [4]byte, seg tsFakeTCPSegment, raw []byte) {
-+	if !l.isV6 && l.filterIP4 && dstIP4 != l.bindIP4 {
-+		return
++func (l *tsFakeTCPListener) newEndpoint(src netip.AddrPort, dstIP4 [4]byte, dstPort uint16, isn uint32) *tsFakeTCPEndpoint {
++	if l.isV6 {
++		ep := newTSFakeTCPEndpointV6(dstPort, src.Port(), isn, true)
++		ep.remoteIP6 = src.Addr().As16()
++		if l.filterIP6 {
++			ep.localIP6 = l.bindIP6
++		}
++		return ep
 +	}
-+	now := time.Now()
-+	l.mu.Lock()
-+	tp := l.peers[src]
-+	isPureSYN := seg.flags&tsFakeTCPFlagSYN != 0 && seg.flags&tsFakeTCPFlagACK == 0
-+	if tp == nil || (isPureSYN && tp.ep.shouldResetForSYN(seg.seq)) {
-+		if seg.flags&tsFakeTCPFlagSYN == 0 {
-+			l.mu.Unlock()
-+			return
-+		}
-+		if tp == nil {
-+			if now.Sub(l.lastSweep) > tsFakeTCPPeerSweepGap {
-+				l.sweepLocked(now)
-+				l.lastSweep = now
-+			}
-+			if len(l.peers) >= tsFakeTCPMaxPeers {
-+				l.mu.Unlock()
-+				return
-+			}
-+		}
-+		l.nextISN += 0x01000000
-+		var ep *tsFakeTCPEndpoint
-+		if l.isV6 {
-+			ep = newTSFakeTCPEndpointV6(seg.dstPort, src.Port(), l.nextISN, true)
-+			ep.remoteIP6 = src.Addr().As16()
-+			if l.filterIP6 {
-+				ep.localIP6 = l.bindIP6
-+			}
-+		} else {
-+			ep = newTSFakeTCPEndpointV4(dstIP4, seg.dstPort, src.Addr().As4(), src.Port(), l.nextISN, true)
-+		}
-+		tp = &tsFakeTCPTrackedPeer{ep: ep, lastSeen: now}
-+		l.peers[src] = tp
-+	}
-+	tp.lastSeen = now
-+	ep := tp.ep
-+	l.mu.Unlock()
++	return newTSFakeTCPEndpointV4(dstIP4, dstPort, src.Addr().As4(), src.Port(), isn, true)
++}
 +
-+	send, deliver := ep.OnPacket(raw)
-+	for _, pkt := range send {
++func (l *tsFakeTCPListener) sendReply(src netip.AddrPort, pkts [][]byte) {
++	for _, pkt := range pkts {
 +		if l.isV6 {
 +			_ = l.s.sendV6(pkt, src.Addr().As16())
 +		} else {
 +			_ = l.s.sendV4(pkt, src.Addr().As4())
 +		}
 +	}
++}
++
++func (l *tsFakeTCPListener) onPacket(src netip.AddrPort, dstIP4 [4]byte, seg tsFakeTCPSegment, raw []byte) {
++	if !l.isV6 && l.filterIP4 && dstIP4 != l.bindIP4 {
++		return
++	}
++	now := time.Now()
++	key := tsFakeTCPPeerKey{src: src, dstPort: seg.dstPort}
++	isPureSYN := seg.flags&tsFakeTCPFlagSYN != 0 && seg.flags&tsFakeTCPFlagACK == 0
++
++	var (
++		ep           *tsFakeTCPEndpoint
++		checkPending *tsFakeTCPTrackedPeer
++	)
++	l.mu.Lock()
++	if isPureSYN {
++		if pend := l.pending[key]; pend != nil && !pend.ep.shouldResetForSYN(seg.seq) {
++			pend.lastSeen = now
++			ep = pend.ep
++		} else {
++			if pend == nil {
++				if now.Sub(l.lastSweep) > tsFakeTCPPeerSweepGap || len(l.pending) >= tsFakeTCPMaxPeers {
++					l.sweepLocked(now)
++					l.lastSweep = now
++				}
++				if len(l.pending) >= tsFakeTCPMaxPeers {
++					l.mu.Unlock()
++					return
++				}
++			}
++			ep = l.newEndpoint(src, dstIP4, seg.dstPort, tsRandFakeTCPISN())
++			l.pending[key] = &tsFakeTCPTrackedPeer{ep: ep, lastSeen: now}
++		}
++	} else if pend := l.pending[key]; pend != nil && seg.flags&tsFakeTCPFlagACK != 0 && seg.flags&tsFakeTCPFlagRST == 0 && seg.ack == pend.ep.synSeq+1 {
++		pend.lastSeen = now
++		checkPending = pend
++		ep = pend.ep
++	} else if pend := l.pending[key]; pend != nil && seg.flags&tsFakeTCPFlagRST != 0 && l.peers[key] == nil {
++		pend.lastSeen = now
++		checkPending = pend
++		ep = pend.ep
++	} else if tp := l.peers[key]; tp != nil {
++		tp.lastSeen = now
++		ep = tp.ep
++	} else {
++		l.mu.Unlock()
++		return
++	}
++	l.mu.Unlock()
++
++	send, deliver := ep.OnPacket(raw)
++	if checkPending != nil {
++		l.mu.Lock()
++		if cur := l.pending[key]; cur == checkPending {
++			if ep.Established() {
++				if now.Sub(l.lastSweep) > tsFakeTCPPeerSweepGap || (l.peers[key] == nil && len(l.peers) >= tsFakeTCPMaxPeers) {
++					l.sweepLocked(now)
++					l.lastSweep = now
++				}
++				delete(l.pending, key)
++				if l.peers[key] != nil || len(l.peers) < tsFakeTCPMaxPeers {
++					checkPending.lastSeen = now
++					l.peers[key] = checkPending
++				}
++			} else if ep.isClosed() {
++				delete(l.pending, key)
++			}
++		}
++		l.mu.Unlock()
++	}
++	l.sendReply(src, send)
 +	for _, d := range deliver {
 +		select {
-+		case l.recvCh <- tsFakeTCPRawItem{data: d, peer: src}:
++		case l.recvCh <- tsFakeTCPRawItem{data: d, peer: src, dstPort: seg.dstPort}:
 +		case <-l.s.closed:
 +			return
 +		default:
@@ -8528,6 +8683,25 @@ index 0000000..4710714
 +			delete(l.peers, k)
 +		}
 +	}
++	for k, tp := range l.pending {
++		if now.Sub(tp.lastSeen) > tsFakeTCPPendingTTL {
++			delete(l.pending, k)
++		}
++	}
++}
++
++func (l *tsFakeTCPListener) PeerMSS(addr net.Addr) int {
++	key, ok := tsFakeTCPAddrKey(addr, l.firstPort)
++	if !ok {
++		return 0
++	}
++	l.mu.Lock()
++	tp := l.peers[key]
++	l.mu.Unlock()
++	if tp == nil {
++		return 0
++	}
++	return tp.ep.PeerMSS()
 +}
 +
 +func (l *tsFakeTCPListener) ReadFrom(b []byte) (int, net.Addr, error) {
@@ -8550,7 +8724,7 @@ index 0000000..4710714
 +			if t != nil {
 +				t.Stop()
 +			}
-+			return copy(b, it.data), net.UDPAddrFromAddrPort(it.peer), nil
++			return copy(b, it.data), tsFakeTCPPeerAddr{src: it.peer, dstPort: it.dstPort}, nil
 +		case <-notify:
 +			if t != nil {
 +				t.Stop()
@@ -8571,12 +8745,12 @@ index 0000000..4710714
 +	if len(b) > tsFakeTCPMaxPayload {
 +		return 0, fmt.Errorf("tsubasa faketcp: datagram %d exceeds max payload %d", len(b), tsFakeTCPMaxPayload)
 +	}
-+	ap, ok := tsAddrToNetip(addr)
++	key, ok := tsFakeTCPAddrKey(addr, l.firstPort)
 +	if !ok {
 +		return 0, fmt.Errorf("tsubasa faketcp: invalid peer address %v", addr)
 +	}
 +	l.mu.Lock()
-+	tp := l.peers[ap]
++	tp := l.peers[key]
 +	l.mu.Unlock()
 +	if tp == nil {
 +		return 0, errors.New("tsubasa faketcp: unknown peer")
@@ -8587,9 +8761,9 @@ index 0000000..4710714
 +	}
 +	var err error
 +	if l.isV6 {
-+		err = l.s.sendV6(pkt, ap.Addr().As16())
++		err = l.s.sendV6(pkt, key.src.Addr().As16())
 +	} else {
-+		err = l.s.sendV4(pkt, ap.Addr().As4())
++		err = l.s.sendV4(pkt, key.src.Addr().As4())
 +	}
 +	if err != nil {
 +		return 0, err
@@ -8604,20 +8778,20 @@ index 0000000..4710714
 +		localIP6 = l.bindIP6
 +	}
 +	for i := 0; i < len(items); {
-+		ap, ok := tsAddrToNetip(items[i].addr)
++		key, ok := tsFakeTCPAddrKey(items[i].addr, l.firstPort)
 +		if !ok {
 +			return sent, fmt.Errorf("tsubasa faketcp: invalid peer address %v", items[i].addr)
 +		}
 +		j := i + 1
 +		for j < len(items) {
-+			nextAP, nok := tsAddrToNetip(items[j].addr)
-+			if !nok || nextAP != ap {
++			nextKey, nok := tsFakeTCPAddrKey(items[j].addr, l.firstPort)
++			if !nok || nextKey != key {
 +				break
 +			}
 +			j++
 +		}
 +		l.mu.Lock()
-+		tp := l.peers[ap]
++		tp := l.peers[key]
 +		l.mu.Unlock()
 +		if tp == nil {
 +			return sent, errors.New("tsubasa faketcp: unknown peer")
@@ -8629,7 +8803,7 @@ index 0000000..4710714
 +			}
 +			datas[k-i] = items[k].data
 +		}
-+		n, err := l.s.sendRun(tp.ep, ap, localIP6, datas, joined)
++		n, err := l.s.sendRun(tp.ep, key.src, localIP6, datas, joined)
 +		sent += n
 +		if err != nil {
 +			return sent, err
@@ -8715,6 +8889,23 @@ index 0000000..4710714
 +	}
 +}
 +
++func (d *tsFakeTCPDualListener) PeerMSS(addr net.Addr) int {
++	ap, ok := tsAddrToNetip(addr)
++	if !ok {
++		return 0
++	}
++	if ap.Addr().Is6() {
++		if d.v6 == nil {
++			return 0
++		}
++		return d.v6.PeerMSS(addr)
++	}
++	if d.v4 == nil {
++		return 0
++	}
++	return d.v4.PeerMSS(addr)
++}
++
 +func (d *tsFakeTCPDualListener) ReadFrom(b []byte) (int, net.Addr, error) {
 +	for {
 +		dl, notify := d.readDL.load()
@@ -8735,7 +8926,7 @@ index 0000000..4710714
 +			if t != nil {
 +				t.Stop()
 +			}
-+			return copy(b, it.data), net.UDPAddrFromAddrPort(it.peer), nil
++			return copy(b, it.data), tsFakeTCPPeerAddr{src: it.peer, dstPort: it.dstPort}, nil
 +		case <-notify:
 +			if t != nil {
 +				t.Stop()
@@ -9431,10 +9622,10 @@ index 0000000..1d2516a
 +}
 diff --git a/transport/hysteria/tsubasa/faketcp_test.go b/transport/hysteria/tsubasa/faketcp_test.go
 new file mode 100644
-index 0000000..77ca525
+index 0000000..8360c8f
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/faketcp_test.go
-@@ -0,0 +1,997 @@
+@@ -0,0 +1,1069 @@
 +package tsubasa
 +
 +import (
@@ -10432,6 +10623,78 @@ index 0000000..77ca525
 +		t.Fatalf("trusted zero-checksum SYN must be accepted, got %d replies", len(send))
 +	}
 +}
++
++func TestFakeTCPHardeningAndMSS(t *testing.T) {
++	// 1. IPv6 SYN emits MSS=1440 and SYN window=64800.
++	cli6 := newTSFakeTCPEndpointV6(40000, 443, 1000, false)
++	syn6 := cli6.Open()
++	seg6, err := tsParseFakeTCPPacketV6(syn6)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if seg6.window != tsFakeTCPSYNWindowV6 {
++		t.Fatalf("v6 SYN window = %d, want %d", seg6.window, tsFakeTCPSYNWindowV6)
++	}
++	if off := tsParseFakeTCPOffer(seg6.options); off.mss != tsFakeTCPMSSV6 {
++		t.Fatalf("v6 SYN MSS = %d, want %d", off.mss, tsFakeTCPMSSV6)
++	}
++
++	// 2. Handshake rejects bad ACK and learns peer MSS.
++	cli := newTSFakeTCPEndpointV4(testFTCPIP4, 40001, testFTSIP4, 443, 2000, false)
++	srv := newTSFakeTCPEndpointV4(testFTSIP4, 443, testFTCPIP4, 40001, 6000, true)
++	syn := tsBuildFakeTCPPacketV4(tsFakeTCPSegment{
++		srcIP: testFTCPIP4, dstIP: testFTSIP4, srcPort: 40001, dstPort: 443,
++		seq: 2000, flags: tsFakeTCPFlagSYN, options: []byte{2, 4, 0x05, 0x50}, ttl: 128, // MSS=1360
++	})
++	_ = cli.Open()
++	synack, _ := srv.OnPacket(syn)
++	if srv.PeerMSS() != 1360 {
++		t.Fatalf("server PeerMSS = %d, want 1360", srv.PeerMSS())
++	}
++	badSynAck := tsBuildFakeTCPPacketV4(tsFakeTCPSegment{
++		srcIP: testFTSIP4, dstIP: testFTCPIP4, srcPort: 443, dstPort: 40001,
++		seq: 6000, ack: 9999, flags: tsFakeTCPFlagSYN | tsFakeTCPFlagACK, ttl: 64,
++	})
++	if send, _ := cli.OnPacket(badSynAck); len(send) != 0 || cli.Established() {
++		t.Fatal("client must reject SYN-ACK with bad ack number")
++	}
++	badThirdAck := tsBuildFakeTCPPacketV4(tsFakeTCPSegment{
++		srcIP: testFTCPIP4, dstIP: testFTSIP4, srcPort: 40001, dstPort: 443,
++		seq: 2001, ack: 9999, flags: tsFakeTCPFlagACK, ttl: 128,
++	})
++	srv.OnPacket(badThirdAck)
++	if srv.Established() {
++		t.Fatal("server must reject 3rd ACK with bad ack number")
++	}
++	ack, _ := cli.OnPacket(synack[0])
++	if !cli.Established() || cli.PeerMSS() != tsFakeTCPMSSV4 {
++		t.Fatalf("client established=%v peerMSS=%d", cli.Established(), cli.PeerMSS())
++	}
++	srv.OnPacket(ack[0])
++	if !srv.Established() {
++		t.Fatal("server failed to establish on valid ACK")
++	}
++
++	// 3. Challenge ACK is rate-limited to 20ms.
++	inWinRST := tsBuildFakeTCPPacketV4(tsFakeTCPSegment{
++		srcIP: testFTCPIP4, dstIP: testFTSIP4, srcPort: 40001, dstPort: 443,
++		seq: srv.rcvSeq + 10, flags: tsFakeTCPFlagRST, ttl: 128,
++	})
++	if send, _ := srv.OnPacket(inWinRST); len(send) != 1 {
++		t.Fatalf("first in-window RST should trigger 1 Challenge ACK, got %d", len(send))
++	}
++	if send, _ := srv.OnPacket(inWinRST); len(send) != 0 {
++		t.Fatalf("immediate repeat in-window RST must be throttled, got %d", len(send))
++	}
++
++	// 4. Multi-port peer key isolates same client src across different dstPorts.
++	srcAP := netip.MustParseAddrPort("198.51.100.1:40001")
++	k1, ok1 := tsFakeTCPAddrKey(tsFakeTCPPeerAddr{src: srcAP, dstPort: 443}, 80)
++	k2, ok2 := tsFakeTCPAddrKey(tsFakeTCPPeerAddr{src: srcAP, dstPort: 8443}, 80)
++	if !ok1 || !ok2 || k1 == k2 {
++		t.Fatalf("expected distinct peer keys for different dstPorts: %+v vs %+v", k1, k2)
++	}
++}
 diff --git a/transport/hysteria/tsubasa/faketcp_track.go b/transport/hysteria/tsubasa/faketcp_track.go
 new file mode 100644
 index 0000000..317f781
@@ -10591,7 +10854,7 @@ index 0000000..7ad17ee
 +func tsLoosenFakeTCPConntrack(netip.Addr, netip.Addr, uint16, uint16, bool) {}
 diff --git a/transport/hysteria/tsubasa/faketcp_windows.go b/transport/hysteria/tsubasa/faketcp_windows.go
 new file mode 100644
-index 0000000..c8d4fe9
+index 0000000..179fbf0
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/faketcp_windows.go
 @@ -0,0 +1,1460 @@
@@ -11301,9 +11564,7 @@ index 0000000..c8d4fe9
 +		if netip.AddrFrom16(srcIP).Unmap() != s.peer.Addr() {
 +			return
 +		}
-+		cp := make([]byte, len(raw))
-+		copy(cp, raw)
-+		s.onPacket(cp, csumValid)
++		s.onPacket(raw, csumValid)
 +		return
 +	}
 +	seg, _, err := tsParseFakeTCPPacketV4NoCsum(raw)
@@ -11313,9 +11574,7 @@ index 0000000..c8d4fe9
 +	if netip.AddrFrom4(seg.srcIP) != s.peer.Addr() {
 +		return
 +	}
-+	cp := make([]byte, len(raw))
-+	copy(cp, raw)
-+	s.onPacket(cp, csumValid)
++	s.onPacket(raw, csumValid)
 +}
 +
 +func (s *tsFakeTCPWinSock) readLoop() {
@@ -11710,6 +11969,10 @@ index 0000000..c8d4fe9
 +	closed       chan struct{}
 +	closeOnce    sync.Once
 +	releaseRoute func()
++}
++
++func (c *tsFakeTCPWinClientConn) PeerMSS() int {
++	return c.ep.PeerMSS()
 +}
 +
 +func (c *tsFakeTCPWinClientConn) onPacket(raw []byte, csumValid bool) {
@@ -12426,13 +12689,14 @@ index 0000000..cda34c4
 +}
 diff --git a/transport/hysteria/tsubasa/fec.go b/transport/hysteria/tsubasa/fec.go
 new file mode 100644
-index 0000000..4238235
+index 0000000..3e8e55b
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/fec.go
-@@ -0,0 +1,1120 @@
+@@ -0,0 +1,1113 @@
 +package tsubasa
 +
 +import (
++	"crypto/subtle"
 +	"encoding/binary"
 +	"math"
 +	"sync"
@@ -12489,15 +12753,7 @@ index 0000000..4238235
 +	}
 +	src = src[:len(dst)]
 +	if c == 1 {
-+		i := 0
-+		for ; i+8 <= len(dst); i += 8 {
-+			d := binary.LittleEndian.Uint64(dst[i : i+8])
-+			s := binary.LittleEndian.Uint64(src[i : i+8])
-+			binary.LittleEndian.PutUint64(dst[i:i+8], d^s)
-+		}
-+		for ; i < len(dst); i++ {
-+			dst[i] ^= src[i]
-+		}
++		subtle.XORBytes(dst, dst, src)
 +		return
 +	}
 +	n := 0
@@ -14124,10 +14380,10 @@ index 0000000..9caaf64
 +	RET
 diff --git a/transport/hysteria/tsubasa/fec_kernel_arm64.go b/transport/hysteria/tsubasa/fec_kernel_arm64.go
 new file mode 100644
-index 0000000..10ee705
+index 0000000..ad80934
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/fec_kernel_arm64.go
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,117 @@
 +//go:build arm64 && !purego
 +
 +package tsubasa
@@ -14143,6 +14399,12 @@ index 0000000..10ee705
 +//go:noescape
 +func fecMulNEON(tab *[32]byte, dst, src *byte, n int)
 +
++//go:noescape
++func fecMulAdd1to2NEON(dst0, dst1, src *byte, n int, tab0, tab1 *[32]byte)
++
++//go:noescape
++func fecMulAdd1to2EOR3(dst0, dst1, src *byte, n int, tab0, tab1 *[32]byte)
++
 +var fecKernels = []fecKernel{
 +	{
 +		name:   "neon-eor3",
@@ -14156,6 +14418,7 @@ index 0000000..10ee705
 +		mul: func(dst, src []byte, c byte) {
 +			fecMulNEON(&fecNibbles[c], &dst[0], &src[0], len(dst))
 +		},
++		group: 2,
 +	},
 +	{
 +		name:   "neon",
@@ -14168,18 +14431,82 @@ index 0000000..10ee705
 +		mul: func(dst, src []byte, c byte) {
 +			fecMulNEON(&fecNibbles[c], &dst[0], &src[0], len(dst))
 +		},
++		group: 2,
 +	},
 +}
 +
 +func fecSumRuns(dsts, srcs, coeffs [][]byte, l int) {
-+	panic("tsubasa: no fec sum kernel")
++	n, at := len(dsts[0]), 0
++	if l > 0 {
++		n, at = l, fecSymLenHdr
++	}
++	if n <= 0 {
++		return
++	}
++	length := func(d []byte, c byte) {
++		if l > 0 {
++			d[0] ^= gfMulTable[c][byte(l>>8)]
++			d[1] ^= gfMulTable[c][byte(l)]
++		}
++	}
++	if len(dsts) != 2 || n < 16 {
++		for j, d := range dsts {
++			c := byte(0)
++			for i, s := range srcs {
++				if (l > 0 && len(s) != l) || len(s) == 0 {
++					continue
++				}
++				c ^= coeffs[j][i]
++				gfAddMul(d[at:at+n], s[:n], coeffs[j][i])
++			}
++			length(d, c)
++		}
++		return
++	}
++	d0, d1 := dsts[0][at:at+n], dsts[1][at:at+n]
++	vn := n &^ 15
++	useEOR3 := fecBestKernel != nil && fecBestKernel.name == "neon-eor3"
++	var all0, all1 byte
++	for i, s := range srcs {
++		if (l > 0 && len(s) != l) || len(s) == 0 {
++			continue
++		}
++		c0, c1 := coeffs[0][i], coeffs[1][i]
++		all0 ^= c0
++		all1 ^= c1
++		switch {
++		case c0 == 0:
++			gfAddMul(d1, s[:n], c1)
++		case c1 == 0:
++			gfAddMul(d0, s[:n], c0)
++		case c0 == 1 || c1 == 1:
++			gfAddMul(d0, s[:n], c0)
++			gfAddMul(d1, s[:n], c1)
++		default:
++			if useEOR3 {
++				fecMulAdd1to2EOR3(&d0[0], &d1[0], &s[0], vn, &fecNibbles[c0], &fecNibbles[c1])
++			} else {
++				fecMulAdd1to2NEON(&d0[0], &d1[0], &s[0], vn, &fecNibbles[c0], &fecNibbles[c1])
++			}
++			if vn < n {
++				r0, r1 := &gfMulTable[c0], &gfMulTable[c1]
++				for x := vn; x < n; x++ {
++					b := s[x]
++					d0[x] ^= r0[b]
++					d1[x] ^= r1[b]
++				}
++			}
++		}
++	}
++	length(dsts[0], all0)
++	length(dsts[1], all1)
 +}
 diff --git a/transport/hysteria/tsubasa/fec_kernel_arm64.s b/transport/hysteria/tsubasa/fec_kernel_arm64.s
 new file mode 100644
-index 0000000..a40ae71
+index 0000000..06b3cad
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/fec_kernel_arm64.s
-@@ -0,0 +1,150 @@
+@@ -0,0 +1,221 @@
 +//go:build arm64 && !purego
 +
 +#include "textflag.h"
@@ -14329,6 +14656,77 @@ index 0000000..a40ae71
 +	BNE    eor3loop
 +
 +eor3done:
++	RET
++
++// func fecMulAdd1to2NEON(dst0, dst1, src *byte, n int, tab0, tab1 *[32]byte)
++// Computes dst0[i] ^= c0*src[i] and dst1[i] ^= c1*src[i] reading src once (multiple of 16).
++TEXT ·fecMulAdd1to2NEON(SB), NOSPLIT, $0-48
++	MOVD  dst0+0(FP), R0
++	MOVD  dst1+8(FP), R1
++	MOVD  src+16(FP), R2
++	MOVD  n+24(FP), R3
++	MOVD  tab0+32(FP), R4
++	MOVD  tab1+40(FP), R5
++	VLD1  (R4), [V0.B16, V1.B16]
++	VLD1  (R5), [V2.B16, V3.B16]
++	VMOVI $15, V4.B16
++
++add1to2loop:
++	CMP    $16, R3
++	BLT    add1to2done
++	VLD1.P 16(R2), [V5.B16]
++	VUSHR  $4, V5.B16, V6.B16
++	VAND   V4.B16, V5.B16, V5.B16
++	VLD1   (R0), [V11.B16]
++	VLD1   (R1), [V12.B16]
++	VTBL   V5.B16, [V0.B16], V7.B16
++	VTBL   V6.B16, [V1.B16], V8.B16
++	VTBL   V5.B16, [V2.B16], V9.B16
++	VTBL   V6.B16, [V3.B16], V10.B16
++	VEOR   V7.B16, V8.B16, V7.B16
++	VEOR   V9.B16, V10.B16, V9.B16
++	VEOR   V11.B16, V7.B16, V7.B16
++	VEOR   V12.B16, V9.B16, V9.B16
++	VST1.P [V7.B16], 16(R0)
++	VST1.P [V9.B16], 16(R1)
++	SUBS   $16, R3
++	BNE    add1to2loop
++
++add1to2done:
++	RET
++
++// func fecMulAdd1to2EOR3(dst0, dst1, src *byte, n int, tab0, tab1 *[32]byte)
++TEXT ·fecMulAdd1to2EOR3(SB), NOSPLIT, $0-48
++	MOVD  dst0+0(FP), R0
++	MOVD  dst1+8(FP), R1
++	MOVD  src+16(FP), R2
++	MOVD  n+24(FP), R3
++	MOVD  tab0+32(FP), R4
++	MOVD  tab1+40(FP), R5
++	VLD1  (R4), [V0.B16, V1.B16]
++	VLD1  (R5), [V2.B16, V3.B16]
++	VMOVI $15, V4.B16
++
++eor3_1to2loop:
++	CMP    $16, R3
++	BLT    eor3_1to2done
++	VLD1.P 16(R2), [V5.B16]
++	VUSHR  $4, V5.B16, V6.B16
++	VAND   V4.B16, V5.B16, V5.B16
++	VLD1   (R0), [V11.B16]
++	VLD1   (R1), [V12.B16]
++	VTBL   V5.B16, [V0.B16], V7.B16
++	VTBL   V6.B16, [V1.B16], V8.B16
++	VTBL   V5.B16, [V2.B16], V9.B16
++	VTBL   V6.B16, [V3.B16], V10.B16
++	VEOR3  V7.B16, V8.B16, V11.B16, V7.B16
++	VEOR3  V9.B16, V10.B16, V12.B16, V9.B16
++	VST1.P [V7.B16], 16(R0)
++	VST1.P [V9.B16], 16(R1)
++	SUBS   $16, R3
++	BNE    eor3_1to2loop
++
++eor3_1to2done:
 +	RET
 diff --git a/transport/hysteria/tsubasa/fec_kernel_other.go b/transport/hysteria/tsubasa/fec_kernel_other.go
 new file mode 100644
@@ -17659,10 +18057,10 @@ index 0000000..0c1f35c
 +}
 diff --git a/transport/hysteria/tsubasa/proto.go b/transport/hysteria/tsubasa/proto.go
 new file mode 100644
-index 0000000..6fe6092
+index 0000000..17d3f79
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/proto.go
-@@ -0,0 +1,1407 @@
+@@ -0,0 +1,1436 @@
 +package tsubasa
 +
 +import (
@@ -17956,7 +18354,19 @@ index 0000000..6fe6092
 +	return c, nil
 +}
 +
-+func (c *tsCrypto) seal(plain, dst []byte) []byte {
++var (
++	tsDirAADC2S = []byte("C")
++	tsDirAADS2C = []byte("S")
++)
++
++func tsDirAAD(fromClient bool) []byte {
++	if fromClient {
++		return tsDirAADC2S
++	}
++	return tsDirAADS2C
++}
++
++func (c *tsCrypto) seal(plain, dst []byte, fromClient bool) []byte {
 +	total := tsWireWrapOvh + len(plain)
 +	if cap(dst) < total {
 +		dst = make([]byte, tsWireNonceLen, total)
@@ -17965,14 +18375,14 @@ index 0000000..6fe6092
 +	}
 +	copy(dst[0:4], c.noncePrefix[:])
 +	binary.BigEndian.PutUint64(dst[4:12], c.nonceSeq.Add(1))
-+	return c.aead.Seal(dst, dst, plain, nil)
++	return c.aead.Seal(dst, dst, plain, tsDirAAD(fromClient))
 +}
 +
-+func (c *tsCrypto) open(wire, dst []byte) ([]byte, bool) {
++func (c *tsCrypto) open(wire, dst []byte, fromClient bool) ([]byte, bool) {
 +	if len(wire) < tsWireWrapOvh+tsFrameHdrLen {
 +		return nil, false
 +	}
-+	plain, err := c.aead.Open(dst[:0], wire[:tsWireNonceLen], wire[tsWireNonceLen:], nil)
++	plain, err := c.aead.Open(dst[:0], wire[:tsWireNonceLen], wire[tsWireNonceLen:], tsDirAAD(fromClient))
 +	if err != nil || len(plain) < tsFrameHdrLen {
 +		return nil, false
 +	}
@@ -17981,26 +18391,22 @@ index 0000000..6fe6092
 +
 +const (
 +	tsReplaySmallWords = 128
-+	tsReplaySmallSize  = tsReplaySmallWords * 64 // 8,192 bits (1 KB inline)
++	tsReplaySmallMask  = tsReplaySmallWords - 1
++	tsReplaySmallSize  = (tsReplaySmallWords - 1) * 64 // 8,128 bits (RFC 6479 non-aliasing, 1 KB inline)
 +	tsReplayLargeWords = 2048
-+	tsReplayLargeSize  = tsReplayLargeWords * 64 // 131,072 bits (16 KB on-demand)
++	tsReplayLargeMask  = tsReplayLargeWords - 1
++	tsReplayLargeSize  = (tsReplayLargeWords - 1) * 64 // 131,008 bits (RFC 6479 non-aliasing, 16 KB on-demand)
 +	tsReplayPromoteAge = tsReplaySmallSize / 2
 +	tsReplayPromoteCnt = 65536
 +)
 +
 +type tsReplayWindow struct {
-+	init  bool
-+	high  uint32
-+	seen  uint64
-+	small [tsReplaySmallWords]uint64
-+	big   []uint64
-+}
-+
-+func (w *tsReplayWindow) words() []uint64 {
-+	if w.big != nil {
-+		return w.big
-+	}
-+	return w.small[:]
++	init   bool
++	high   uint32
++	high64 uint64
++	seen   uint64
++	small  [tsReplaySmallWords]uint64
++	big    []uint64
 +}
 +
 +func (w *tsReplayWindow) size() uint32 {
@@ -18014,14 +18420,28 @@ index 0000000..6fe6092
 +	if w.big != nil {
 +		return
 +	}
-+	w.big = make([]uint64, tsReplayLargeWords)
-+	copy(w.big[:tsReplaySmallWords], w.small[:])
++	big := make([]uint64, tsReplayLargeWords)
++	var minSeq64 uint64
++	if w.high64 >= tsReplaySmallSize {
++		minSeq64 = w.high64 - (tsReplaySmallSize - 1)
++	}
++	startBlock := minSeq64 >> 6
++	endBlock := w.high64 >> 6
++	for b := startBlock; b <= endBlock; b++ {
++		word := w.small[b&tsReplaySmallMask]
++		if b == startBlock && minSeq64&63 != 0 {
++			word &= ^uint64(0) << (minSeq64 & 63)
++		}
++		big[b&tsReplayLargeMask] = word
++	}
++	w.big = big
 +}
 +
 +func (w *tsReplayWindow) accept(seq uint32) bool {
 +	if !w.init {
 +		w.init = true
 +		w.high = seq
++		w.high64 = 0
 +		w.seen = 1
 +		w.small[0] = 1
 +		return true
@@ -18032,33 +18452,34 @@ index 0000000..6fe6092
 +		if w.big == nil && (shift >= tsReplayPromoteAge || (w.seen >= tsReplayPromoteCnt && shift >= 64)) {
 +			w.promote()
 +		}
-+		bits := w.words()
-+		nWords := len(bits)
-+		winSize := uint32(nWords * 64)
-+		if shift >= winSize {
++		bits := w.small[:]
++		mask := uint64(tsReplaySmallMask)
++		nWords := uint64(tsReplaySmallWords)
++		if w.big != nil {
++			bits = w.big
++			mask = tsReplayLargeMask
++			nWords = tsReplayLargeWords
++		}
++		oldBlock := w.high64 >> 6
++		newHigh64 := w.high64 + uint64(shift)
++		newBlock := newHigh64 >> 6
++		if newBlock-oldBlock >= nWords {
 +			for i := range bits {
 +				bits[i] = 0
 +			}
 +		} else {
-+			wordShift := int(shift / 64)
-+			bitShift := shift % 64
-+			if wordShift > 0 {
-+				copy(bits[wordShift:], bits[:nWords-wordShift])
-+				for i := 0; i < wordShift; i++ {
-+					bits[i] = 0
-+				}
-+			}
-+			if bitShift > 0 {
-+				for i := nWords - 1; i > 0; i-- {
-+					bits[i] = (bits[i] << bitShift) | (bits[i-1] >> (64 - bitShift))
-+				}
-+				bits[0] <<= bitShift
++			for b := oldBlock + 1; b <= newBlock; b++ {
++				bits[b&mask] = 0
 +			}
 +		}
-+		bits[0] |= 1
++		bits[newBlock&mask] |= uint64(1) << (newHigh64 & 63)
 +		w.high = seq
++		w.high64 = newHigh64
 +		w.seen++
 +		return true
++	}
++	if diff == 0 {
++		return false
 +	}
 +	age := uint32(-diff)
 +	if w.big == nil && age >= tsReplayPromoteAge && age < tsReplaySmallSize {
@@ -18067,13 +18488,19 @@ index 0000000..6fe6092
 +	if age >= w.size() {
 +		return false
 +	}
-+	bits := w.words()
-+	word := age / 64
-+	mask := uint64(1) << (age % 64)
-+	if bits[word]&mask != 0 {
++	bits := w.small[:]
++	mask := uint64(tsReplaySmallMask)
++	if w.big != nil {
++		bits = w.big
++		mask = tsReplayLargeMask
++	}
++	seq64 := w.high64 - uint64(age)
++	wordIdx := (seq64 >> 6) & mask
++	bit := uint64(1) << (seq64 & 63)
++	if bits[wordIdx]&bit != 0 {
 +		return false
 +	}
-+	bits[word] |= mask
++	bits[wordIdx] |= bit
 +	w.seen++
 +	return true
 +}
@@ -19072,7 +19499,7 @@ index 0000000..6fe6092
 +}
 diff --git a/transport/hysteria/tsubasa/tsubasa_312_test.go b/transport/hysteria/tsubasa/tsubasa_312_test.go
 new file mode 100644
-index 0000000..9aa8614
+index 0000000..a549284
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/tsubasa_312_test.go
 @@ -0,0 +1,739 @@
@@ -19420,7 +19847,7 @@ index 0000000..9aa8614
 +	plain := make([]byte, tsFrameHdrLen+len(body))
 +	tsEncodeHeader(plain, tsFrameData, 42, 0, 1)
 +	copy(plain[tsFrameHdrLen:], body)
-+	wire := cr.seal(plain, nil)
++	wire := cr.seal(plain, nil, true)
 +	if wire[0] != 0x17 || wire[1] != 0x03 || wire[2] != 0x03 {
 +		t.Fatalf("test setup failed: wire prefix=%x", wire[:3])
 +	}
@@ -19514,7 +19941,7 @@ index 0000000..9aa8614
 +		plain := make([]byte, tsFrameHdrLen+len(body))
 +		tsEncodeHeader(plain, tsFrameProbeReq, 777, path, seq)
 +		copy(plain[tsFrameHdrLen:], body[:])
-+		sock.inCh <- tsDeliveredPkt{data: cr.seal(plain, nil), addr: clientAddr}
++		sock.inCh <- tsDeliveredPkt{data: cr.seal(plain, nil, true), addr: clientAddr}
 +	}
 +	sendData := func(sock *collisionSock, path uint8, seq uint32, payload string) {
 +		body := make([]byte, tsDataBodyHdr+len(payload))
@@ -19523,7 +19950,7 @@ index 0000000..9aa8614
 +		plain := make([]byte, tsFrameHdrLen+len(body))
 +		tsEncodeHeader(plain, tsFrameData, 777, path, seq)
 +		copy(plain[tsFrameHdrLen:], body)
-+		sock.inCh <- tsDeliveredPkt{data: cr.seal(plain, nil), addr: clientAddr}
++		sock.inCh <- tsDeliveredPkt{data: cr.seal(plain, nil, true), addr: clientAddr}
 +	}
 +	sendFecCfgFraming := func(sock *collisionSock, path uint8, seq uint32) {
 +		var body [4]byte
@@ -19531,7 +19958,7 @@ index 0000000..9aa8614
 +		plain := make([]byte, tsFrameHdrLen+4)
 +		tsEncodeHeader(plain, tsFrameFecCfg, 777, path, seq)
 +		copy(plain[tsFrameHdrLen:], body[:])
-+		sock.inCh <- tsDeliveredPkt{data: cr.seal(plain, nil), addr: clientAddr}
++		sock.inCh <- tsDeliveredPkt{data: cr.seal(plain, nil, true), addr: clientAddr}
 +	}
 +
 +	sendData(udpSock, 0, 1, "from-udp")
@@ -19817,10 +20244,10 @@ index 0000000..9aa8614
 +}
 diff --git a/transport/hysteria/tsubasa/tsubasa_test.go b/transport/hysteria/tsubasa/tsubasa_test.go
 new file mode 100644
-index 0000000..0957425
+index 0000000..66dc797
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/tsubasa_test.go
-@@ -0,0 +1,2569 @@
+@@ -0,0 +1,2623 @@
 +package tsubasa
 +
 +import (
@@ -20342,7 +20769,7 @@ index 0000000..0957425
 +	if !ok {
 +		t.Fatal("encodeFecCfg failed")
 +	}
-+	plainCfg, ok := cr.open(cfgPkt.wire, nil)
++	plainCfg, ok := cr.open(cfgPkt.wire, nil, true)
 +	if !ok {
 +		t.Fatal("open feccfg failed")
 +	}
@@ -20366,7 +20793,7 @@ index 0000000..0957425
 +		if i == 1 || i == 3 || i == 6 {
 +			continue
 +		}
-+		plain, ok := cr.open(w.wire, nil)
++		plain, ok := cr.open(w.wire, nil, true)
 +		if !ok {
 +			t.Fatalf("open packet %d failed", i)
 +		}
@@ -20385,7 +20812,7 @@ index 0000000..0957425
 +
 +	var extraRepairs []tsOutPacket
 +	for _, n := range nacks {
-+		plain, ok := cr.open(n.wire, nil)
++		plain, ok := cr.open(n.wire, nil, false)
 +		if !ok {
 +			t.Fatal("open nack failed")
 +		}
@@ -20397,7 +20824,7 @@ index 0000000..0957425
 +		t.Fatalf("expected at least 2 extra HARQ repairs for 2 missing equations, got %d", len(extraRepairs))
 +	}
 +	for _, r := range extraRepairs {
-+		plain, ok := cr.open(r.wire, nil)
++		plain, ok := cr.open(r.wire, nil, true)
 +		if !ok {
 +			t.Fatal("open extra repair failed")
 +		}
@@ -20420,7 +20847,7 @@ index 0000000..0957425
 +	legacyRecv := newTsSession(99, false, cr, true, 8, 1, 0.001, tsWindow{}, 1452)
 +	body3 := []byte{2, 0, 100}
 +	wire3 := legacyRecv.sealFrame(0, tsFrameFecCfg, body3, 0)
-+	plain3, _ := cr.open(wire3, nil)
++	plain3, _ := cr.open(wire3, nil, false)
 +	legacyRecv.handleDecoded(plain3, nil, nil)
 +	if legacyRecv.peerHARQ.Load() {
 +		t.Fatal("3-byte legacy FecCfg must not enable peerHARQ")
@@ -20463,13 +20890,13 @@ index 0000000..0957425
 +			}
 +			simNow = simNow.Add(step)
 +			for _, n := range receiver.nackScan(simNow) {
-+				if plain, ok := cr.open(n.wire, nil); ok {
++				if plain, ok := cr.open(n.wire, nil, false); ok {
 +					sender.handleDecoded(plain, nil, func(path uint8, wire []byte) {
 +						extraWire++
 +						if drop() {
 +							return
 +						}
-+						if rp, ok := cr.open(wire, nil); ok {
++						if rp, ok := cr.open(wire, nil, true); ok {
 +							for _, p := range receiver.handleDecoded(rp, nil, nil) {
 +								got[string(p)] = true
 +							}
@@ -20486,7 +20913,7 @@ index 0000000..0957425
 +				if drop() {
 +					continue
 +				}
-+				if plain, ok := cr.open(w.wire, nil); ok {
++				if plain, ok := cr.open(w.wire, nil, true); ok {
 +					for _, p := range receiver.handleDecoded(plain, nil, nil) {
 +						got[string(p)] = true
 +					}
@@ -20499,7 +20926,7 @@ index 0000000..0957425
 +		simNow = simNow.Add(tsFECMaxHold)
 +		for _, w := range sender.flushFEC(simNow) {
 +			if !drop() {
-+				if plain, ok := cr.open(w.wire, nil); ok {
++				if plain, ok := cr.open(w.wire, nil, true); ok {
 +					for _, p := range receiver.handleDecoded(plain, nil, nil) {
 +						got[string(p)] = true
 +					}
@@ -20934,7 +21361,7 @@ index 0000000..0957425
 +	// 1. Legacy 4-byte FecCfg (HARQ only, no ZeroRepair) must NOT enable peerZeroRepair.
 +	legacyBody := []byte{1, 0, 0, tsFecFlagHARQ}
 +	legacyWire := receiver.sealFrame(0, tsFrameFecCfg, legacyBody, 0)
-+	legacyPlain, _ := cr.open(legacyWire, nil)
++	legacyPlain, _ := cr.open(legacyWire, nil, false)
 +	sender.handleDecoded(legacyPlain, nil, nil)
 +	if !sender.peerHARQ.Load() || sender.peerZeroRepair.Load() {
 +		t.Fatalf("legacy 4-byte FecCfg flags mismatch: harq=%v zero=%v", sender.peerHARQ.Load(), sender.peerZeroRepair.Load())
@@ -20945,7 +21372,7 @@ index 0000000..0957425
 +	if !ok {
 +		t.Fatal("encodeFecCfg failed")
 +	}
-+	cfgPlain, _ := cr.open(cfgPkt.wire, nil)
++	cfgPlain, _ := cr.open(cfgPkt.wire, nil, false)
 +	sender.handleDecoded(cfgPlain, nil, nil)
 +	if !sender.peerZeroRepair.Load() || !sender.peerCalm.Load() {
 +		t.Fatal("sender did not negotiate peerZeroRepair/peerCalm")
@@ -20953,7 +21380,7 @@ index 0000000..0957425
 +	// Exercise legacy zero-repair warmup path (peer without tsFecFlagCalm).
 +	sender.peerCalm.Store(false)
 +	cfgPkt2, _ := sender.encodeFecCfg()
-+	cfgPlain2, _ := cr.open(cfgPkt2.wire, nil)
++	cfgPlain2, _ := cr.open(cfgPkt2.wire, nil, true)
 +	receiver.handleDecoded(cfgPlain2, nil, nil)
 +	receiver.peerCalm.Store(false)
 +
@@ -20972,7 +21399,7 @@ index 0000000..0957425
 +		for i := 0; i < 8; i++ {
 +			ws := sender.sealDataAndFEC([]byte(fmt.Sprintf("warm-%02d-%d", step, i)))
 +			for _, w := range ws {
-+				if pl, ok := cr.open(w.wire, nil); ok {
++				if pl, ok := cr.open(w.wire, nil, true); ok {
 +					receiver.handleDecoded(pl, nil, nil)
 +				}
 +			}
@@ -20990,7 +21417,7 @@ index 0000000..0957425
 +	if len(zeroWires) != 8 {
 +		t.Fatalf("zero-repair gen emitted %d wire pkts, want 8 (0 repairs)", len(zeroWires))
 +	}
-+	lastPlain, ok := cr.open(zeroWires[7].wire, nil)
++	lastPlain, ok := cr.open(zeroWires[7].wire, nil, true)
 +	if !ok || lastPlain[0] != tsFrameFecData || lastPlain[tsFrameHdrLen+4]&tsFecIdxLastFlag == 0 {
 +		t.Fatalf("last source packet missing tsFecIdxLastFlag: type=0x%02x idxByte=0x%02x", lastPlain[0], lastPlain[tsFrameHdrLen+4])
 +	}
@@ -20998,7 +21425,7 @@ index 0000000..0957425
 +	// Deliver all except packet 7 (the isLast packet itself) -> HARQ must recover packet 7 AND ramp sender redundancy >= 1.
 +	got := make(map[string]bool)
 +	for i := 0; i < 7; i++ {
-+		pl, ok := cr.open(zeroWires[i].wire, nil)
++		pl, ok := cr.open(zeroWires[i].wire, nil, true)
 +		if !ok {
 +			t.Fatal("open failed")
 +		}
@@ -21016,7 +21443,7 @@ index 0000000..0957425
 +	}
 +	var rescues []tsOutPacket
 +	for _, n := range nacks {
-+		pl, _ := cr.open(n.wire, nil)
++		pl, _ := cr.open(n.wire, nil, false)
 +		sender.handleDecoded(pl, nil, func(path uint8, wire []byte) {
 +			rescues = append(rescues, tsOutPacket{path: path, wire: wire})
 +		})
@@ -21025,7 +21452,7 @@ index 0000000..0957425
 +		t.Fatal("expected sender to emit HARQ rescue repair for zero-repair gen")
 +	}
 +	for _, r := range rescues {
-+		pl, _ := cr.open(r.wire, nil)
++		pl, _ := cr.open(r.wire, nil, true)
 +		for _, p := range receiver.handleDecoded(pl, nil, nil) {
 +			got[string(p)] = true
 +		}
@@ -21049,7 +21476,7 @@ index 0000000..0957425
 +		for i := 0; i < 8; i++ {
 +			ws := sender.sealDataAndFEC([]byte(fmt.Sprintf("rewarm-%02d-%d", step, i)))
 +			for _, w := range ws {
-+				if pl, ok := cr.open(w.wire, nil); ok {
++				if pl, ok := cr.open(w.wire, nil, true); ok {
 +					receiver.handleDecoded(pl, nil, nil)
 +				}
 +			}
@@ -21069,7 +21496,7 @@ index 0000000..0957425
 +		if i == 2 {
 +			continue
 +		}
-+		pl, _ := cr.open(w.wire, nil)
++		pl, _ := cr.open(w.wire, nil, true)
 +		for _, p := range receiver.handleDecoded(pl, nil, nil) {
 +			got2[string(p)] = true
 +		}
@@ -21077,13 +21504,13 @@ index 0000000..0957425
 +	simNow = simNow.Add(tsHarqSettle + 5*time.Millisecond)
 +	var rescues2 []tsOutPacket
 +	for _, n := range receiver.nackScan(simNow) {
-+		pl, _ := cr.open(n.wire, nil)
++		pl, _ := cr.open(n.wire, nil, false)
 +		sender.handleDecoded(pl, nil, func(path uint8, wire []byte) {
 +			rescues2 = append(rescues2, tsOutPacket{path: path, wire: wire})
 +		})
 +	}
 +	for _, r := range rescues2 {
-+		pl, _ := cr.open(r.wire, nil)
++		pl, _ := cr.open(r.wire, nil, true)
 +		for _, p := range receiver.handleDecoded(pl, nil, nil) {
 +			got2[string(p)] = true
 +		}
@@ -21132,7 +21559,7 @@ index 0000000..0957425
 +	var dataPaths, repairPaths [2]int
 +	for i := 0; i < 16; i++ {
 +		for _, pkt := range s.sealDataAndFEC([]byte(fmt.Sprintf("div-%02d", i))) {
-+			pl, ok := cr.open(pkt.wire, nil)
++			pl, ok := cr.open(pkt.wire, nil, true)
 +			if !ok {
 +				t.Fatal("open failed")
 +			}
@@ -21261,7 +21688,7 @@ index 0000000..0957425
 +			var dst [128]byte
 +			base := id * perWorker
 +			for i := 0; i < perWorker; i++ {
-+				wire := cr.seal(plain, dst[:0])
++				wire := cr.seal(plain, dst[:0], true)
 +				copy(results[base+i][:], wire[:tsWireNonceLen])
 +			}
 +		}(w)
@@ -21345,7 +21772,7 @@ index 0000000..0957425
 +	sender.fecNackHold = 100 * time.Millisecond
 +
 +	if cfg, ok := receiver.encodeFecCfg(); ok {
-+		if pl, ok2 := cr.open(cfg.wire, nil); ok2 {
++		if pl, ok2 := cr.open(cfg.wire, nil, false); ok2 {
 +			sender.handleDecoded(pl, nil, nil)
 +		}
 +	}
@@ -21357,7 +21784,7 @@ index 0000000..0957425
 +		if i == 0 {
 +			continue
 +		}
-+		if pl, ok := cr.open(pkt.wire, nil); ok {
++		if pl, ok := cr.open(pkt.wire, nil, true); ok {
 +			receiver.handleDecoded(pl, nil, nil)
 +		}
 +	}
@@ -21368,14 +21795,14 @@ index 0000000..0957425
 +		tNow = tNow.Add(10 * time.Millisecond)
 +		for i := 0; i < 10; i++ {
 +			for _, pkt := range sender.sealDataAndFEC(bytes.Repeat([]byte{byte(i)}, 64)) {
-+				if pl, ok := cr.open(pkt.wire, nil); ok {
++				if pl, ok := cr.open(pkt.wire, nil, true); ok {
 +					receiver.handleDecoded(pl, nil, nil)
 +				}
 +			}
 +		}
 +		if g%50 == 0 {
 +			if cfg, ok := receiver.encodeFecCfg(); ok {
-+				if pl, ok2 := cr.open(cfg.wire, nil); ok2 {
++				if pl, ok2 := cr.open(cfg.wire, nil, false); ok2 {
 +					sender.handleDecoded(pl, nil, nil)
 +					sender.peerCalm.Store(false)
 +				}
@@ -21428,7 +21855,7 @@ index 0000000..0957425
 +		if i == 0 {
 +			continue // drop 1 packet
 +		}
-+		if pl, ok := cr.open(pkt.wire, nil); ok {
++		if pl, ok := cr.open(pkt.wire, nil, true); ok {
 +			out := receiver.handleDecoded(pl, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1234}, nil)
 +			delivered += len(out)
 +		}
@@ -21612,6 +22039,7 @@ index 0000000..0957425
 +		defer close(done)
 +		buf := make([]byte, 2048)
 +		targetSeen := 0
++		var respSeq uint32 = 1
 +		for {
 +			_ = serverRaw.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
 +			n, addr, rerr := serverRaw.ReadFromUDP(buf)
@@ -21621,7 +22049,7 @@ index 0000000..0957425
 +				}
 +				return
 +			}
-+			plain, ok := cr.open(buf[:n], nil)
++			plain, ok := cr.open(buf[:n], nil, true)
 +			if !ok || len(plain) < tsFrameHdrLen+8 || plain[0] != tsFrameProbeReq {
 +				continue
 +			}
@@ -21638,7 +22066,11 @@ index 0000000..0957425
 +			var pb [6]byte
 +			binary.BigEndian.PutUint32(pb[0:4], round)
 +			binary.BigEndian.PutUint16(pb[4:6], size)
-+			wire := cc.sess.sealFrame(0, tsFrameProbe, pb[:], int(size)-tsWireWrapOvh)
++			plainResp := make([]byte, int(size)-tsWireWrapOvh)
++			tsEncodeHeader(plainResp, tsFrameProbe, cc.sess.sid, 0, respSeq)
++			respSeq++
++			copy(plainResp[tsFrameHdrLen:], pb[:])
++			wire := cr.seal(plainResp, nil, false)
 +			_, _ = serverRaw.WriteToUDP(wire, addr)
 +		}
 +	}()
@@ -21815,7 +22247,7 @@ index 0000000..0957425
 +	if len(thinPkts) != 1 {
 +		t.Fatalf("expected 1 plain packet for thin calmRest, got %d", len(thinPkts))
 +	}
-+	pl, ok := cr.open(thinPkts[0].wire, nil)
++	pl, ok := cr.open(thinPkts[0].wire, nil, true)
 +	if !ok || pl[0] != tsFrameData {
 +		t.Fatalf("expected plain tsFrameData frame on calmRest thin stream, got ok=%v type=0x%x", ok, pl[0])
 +	}
@@ -21824,7 +22256,7 @@ index 0000000..0957425
 +	var repairs int
 +	for i := 0; i < 20; i++ {
 +		for _, pkt := range s.sealDataAndFEC(bytes.Repeat([]byte{byte(i)}, 200)) {
-+			if dec, ok := cr.open(pkt.wire, nil); ok && dec[0] == tsFrameFecRepair {
++			if dec, ok := cr.open(pkt.wire, nil, true); ok && dec[0] == tsFrameFecRepair {
 +				repairs++
 +			}
 +		}
@@ -22070,7 +22502,7 @@ index 0000000..0957425
 +	// Drop the first wire packet; remaining packets + FEC repair must reconstruct all 2 payloads.
 +	delivered := 0
 +	for i := 1; i < len(allOut); i++ {
-+		plain, ok := cr.open(allOut[i].wire, nil)
++		plain, ok := cr.open(allOut[i].wire, nil, true)
 +		if !ok {
 +			t.Fatalf("open packet %d failed", i)
 +		}
@@ -22119,6 +22551,55 @@ index 0000000..0957425
 +	}
 +	if w.accept(high) {
 +		t.Fatal("expected out-of-window seq rejected")
++	}
++}
++
++func TestTsubasaReplayWindowWrapAndPromotion(t *testing.T) {
++	var w tsReplayWindow
++	start := uint32(0xFFFFFF00)
++	for i := uint32(0); i < 512; i++ {
++		if !w.accept(start + i) {
++			t.Fatalf("expected wrapped seq %#x accepted", start+i)
++		}
++	}
++	if w.accept(start + 10) {
++		t.Fatal("expected duplicate wrapped seq rejected")
++	}
++	// Promote and verify exact old bits remain rejected while holes stay accepted.
++	if !w.accept(start + 512 + tsReplayPromoteAge) {
++		t.Fatal("expected promoting jump accepted")
++	}
++	if w.big == nil {
++		t.Fatal("expected promoted window")
++	}
++	if w.accept(start + 10) {
++		t.Fatal("expected pre-promotion seen seq rejected after promotion")
++	}
++	if !w.accept(start + 512) {
++		t.Fatal("expected pre-promotion hole accepted after promotion")
++	}
++}
++
++func TestTsubasaReflectionRejected(t *testing.T) {
++	cr, err := newTsCrypto("dir-sep-secret")
++	if err != nil {
++		t.Fatal(err)
++	}
++	srv := newTsSession(99, false, cr, false, 8, 1, 0.001, tsWindow{}, 1452)
++	cli := newTsSession(99, true, cr, false, 8, 1, 0.001, tsWindow{}, 1452)
++	s2c := srv.sealFrame(0, tsFrameKeepalive, nil, 0)
++	c2s := cli.sealFrame(0, tsFrameKeepalive, nil, 0)
++	if _, ok := cr.open(s2c, nil, true); ok {
++		t.Fatal("server→client frame must be rejected by server (fromClient=true)")
++	}
++	if _, ok := cr.open(s2c, nil, false); !ok {
++		t.Fatal("server→client frame must be accepted by client (fromClient=false)")
++	}
++	if _, ok := cr.open(c2s, nil, false); ok {
++		t.Fatal("client→server frame must be rejected by client (fromClient=false)")
++	}
++	if _, ok := cr.open(c2s, nil, true); !ok {
++		t.Fatal("client→server frame must be accepted by server (fromClient=true)")
 +	}
 +}
 +
@@ -22251,7 +22732,7 @@ index 0000000..0957425
 +			if len(pkt.wire) > tsTotalBaseOvh+tsDataBodyHdr+len(payload) {
 +				paddedCount++
 +			}
-+			plain, ok := cr.open(pkt.wire, nil)
++			plain, ok := cr.open(pkt.wire, nil, true)
 +			if !ok {
 +				t.Fatal("decrypt failed")
 +			}
@@ -22283,7 +22764,7 @@ index 0000000..0957425
 +	if len(junk.wire) >= win.Lo && len(junk.wire) <= win.Hi {
 +		t.Fatalf("junk frame len %d landed inside drop window [%d,%d]", len(junk.wire), win.Lo, win.Hi)
 +	}
-+	plain, ok := cr.open(junk.wire, nil)
++	plain, ok := cr.open(junk.wire, nil, true)
 +	if !ok || plain[0] != tsFrameJunk {
 +		t.Fatalf("expected valid tsFrameJunk, ok=%v type=0x%x", ok, plain[0])
 +	}
@@ -24655,7 +25136,7 @@ index 0000000..08776f5
 +	require.Equal(t, bbrMaxRandomLoss, b3.lossDown)
 +}
 diff --git a/transport/tuic/congestion_v2/brutal.go b/transport/tuic/congestion_v2/brutal.go
-index 68944e7..3e80596 100644
+index 68944e7..997fa5a 100644
 --- a/transport/tuic/congestion_v2/brutal.go
 +++ b/transport/tuic/congestion_v2/brutal.go
 @@ -1,6 +1,7 @@
@@ -24686,7 +25167,7 @@ index 68944e7..3e80596 100644
  )
  
  var _ congestion.CongestionControlEx = (*BrutalSender)(nil)
-@@ -23,28 +30,60 @@ type BrutalSender struct {
+@@ -23,28 +30,62 @@ type BrutalSender struct {
  	maxDatagramSize congestion.ByteCount
  	pacer           *Pacer
  
@@ -24699,11 +25180,7 @@ index 68944e7..3e80596 100644
 +	lossAcked float64
 +	lossLost  float64
 +	lossAt    monotime.Time
- 
--type brutalPacketInfo struct {
--	timestamp int64
--	ackCount  uint64
--	lossCount uint64
++
 +	// Round-trip & standing-queue tracking for anti-avalanche
 +	lastSentPacket      congestion.PacketNumber
 +	currentRoundTripEnd congestion.PacketNumber
@@ -24713,10 +25190,16 @@ index 68944e7..3e80596 100644
 +	standingRTT         time.Duration
 +	queuedRounds        int
 +	drainRounds         int
-+
-+	bwEst           float64
-+	roundStartAt    monotime.Time
-+	roundAckedBytes uint64
+ 
+-type brutalPacketInfo struct {
+-	timestamp int64
+-	ackCount  uint64
+-	lossCount uint64
++	bwEst            float64
++	roundStartAt     monotime.Time
++	roundAckedBytes  uint64
++	roundSentBytes   uint64
++	roundMaxInFlight congestion.ByteCount
  }
  
  func NewBrutalSender(bps uint64) *BrutalSender {
@@ -24758,7 +25241,7 @@ index 68944e7..3e80596 100644
  func (b *BrutalSender) SetRTTStatsProvider(rttStats congestion.RTTStatsProvider) {
  	b.rttStats = rttStats
  }
-@@ -69,7 +108,14 @@ func (b *BrutalSender) GetCongestionWindow() congestion.ByteCount {
+@@ -69,7 +110,14 @@ func (b *BrutalSender) GetCongestionWindow() congestion.ByteCount {
  	if rtt <= 0 {
  		return brutalInitialCongestionWindow
  	}
@@ -24774,12 +25257,16 @@ index 68944e7..3e80596 100644
  	if cwnd < b.maxDatagramSize {
  		cwnd = b.maxDatagramSize
  	}
-@@ -78,30 +124,109 @@ func (b *BrutalSender) GetCongestionWindow() congestion.ByteCount {
+@@ -78,30 +126,124 @@ func (b *BrutalSender) GetCongestionWindow() congestion.ByteCount {
  
  func (b *BrutalSender) OnPacketSent(sentTime monotime.Time, bytesInFlight congestion.ByteCount, packetNumber congestion.PacketNumber, bytes congestion.ByteCount, isRetransmittable bool) {
  	b.pacer.SentPacket(sentTime, bytes)
 +	if packetNumber > b.lastSentPacket {
 +		b.lastSentPacket = packetNumber
++	}
++	b.roundSentBytes += uint64(bytes)
++	if inflight := bytesInFlight + bytes; inflight > b.roundMaxInFlight {
++		b.roundMaxInFlight = inflight
 +	}
  }
  
@@ -24816,6 +25303,9 @@ index 68944e7..3e80596 100644
 -			timestamp: currentTimestamp,
 -			ackCount:  uint64(len(ackedPackets)),
 -			lossCount: uint64(len(lostPackets)),
++	if priorInFlight > b.roundMaxInFlight {
++		b.roundMaxInFlight = priorInFlight
++	}
 +	if b.rttStats != nil {
 +		if lr := b.rttStats.LatestRTT(); lr > 0 {
 +			if b.minRTT <= 0 || lr < b.minRTT || (b.queuedRounds == 0 && eventTime.Sub(b.minRTTAt) > brutalMinRTTWindow) {
@@ -24845,14 +25335,22 @@ index 68944e7..3e80596 100644
 +				dur := eventTime.Sub(b.roundStartAt)
 +				if dur >= 10*time.Millisecond && dur <= maxRoundDur {
 +					sample := float64(b.roundAckedBytes) / dur.Seconds()
-+					if b.bwEst <= 0 {
-+						b.bwEst = sample
-+					} else {
++					appLimited := float64(b.roundSentBytes) < 0.75*float64(b.pacingRate())*dur.Seconds() &&
++						b.roundMaxInFlight < b.GetCongestionWindow()/2
++					if !appLimited {
++						if b.bwEst <= 0 {
++							b.bwEst = sample
++						} else {
++							b.bwEst = 0.75*b.bwEst + 0.25*sample
++						}
++					} else if b.bwEst > 0 && sample > b.bwEst {
 +						b.bwEst = 0.75*b.bwEst + 0.25*sample
 +					}
 +				}
 +			}
 +			b.roundAckedBytes = 0
++			b.roundSentBytes = 0
++			b.roundMaxInFlight = 0
 +			b.roundStartAt = eventTime
 +			b.currentRoundTripEnd = b.lastSentPacket
 +			if b.roundMinRTT > 0 {
@@ -24897,7 +25395,7 @@ index 68944e7..3e80596 100644
  }
  
  func (b *BrutalSender) SetMaxDatagramSize(size congestion.ByteCount) {
-@@ -109,33 +234,25 @@ func (b *BrutalSender) SetMaxDatagramSize(size congestion.ByteCount) {
+@@ -109,33 +251,33 @@ func (b *BrutalSender) SetMaxDatagramSize(size congestion.ByteCount) {
  	b.pacer.SetMaxDatagramSize(size)
  }
  
@@ -24929,6 +25427,14 @@ index 68944e7..3e80596 100644
 +		b.lossAcked = 0
 +		b.lossLost = 0
 +		b.ackRate = 1.0
++		b.queuedRounds = 0
++		b.drainRounds = 0
++		b.bwEst = 0
++		b.roundMinRTT = 0
++		b.roundAckedBytes = 0
++		b.roundSentBytes = 0
++		b.roundMaxInFlight = 0
++		b.roundStartAt = 0
  	}
 -	if ackCount+lossCount < brutalMinSampleCount {
 -		b.ackRate = 1

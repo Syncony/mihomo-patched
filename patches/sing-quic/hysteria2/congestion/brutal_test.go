@@ -73,7 +73,52 @@ func TestBrutalAntiAvalancheAndRTO(t *testing.T) {
 	}
 
 	bs.OnRetransmissionTimeout(true)
-	if bs.ackRate != 1.0 || bs.lossLost != 0 {
-		t.Fatalf("expected RTO to reset loss counters, got ackRate=%f lossLost=%f", bs.ackRate, bs.lossLost)
+	if bs.ackRate != 1.0 || bs.lossLost != 0 || bs.queuedRounds != 0 || bs.drainRounds != 0 || bs.bwEst != 0 || bs.roundMinRTT != 0 {
+		t.Fatalf("expected RTO to reset loss/queue/bw state, got ackRate=%f lossLost=%f queued=%d drain=%d bwEst=%f roundMinRTT=%v",
+			bs.ackRate, bs.lossLost, bs.queuedRounds, bs.drainRounds, bs.bwEst, bs.roundMinRTT)
+	}
+}
+
+func TestBrutalAppLimitedDoesNotCollapseBWEst(t *testing.T) {
+	rtt := &fakeRTTStats{
+		min:      40 * time.Millisecond,
+		latest:   40 * time.Millisecond,
+		smoothed: 40 * time.Millisecond,
+		mdev:     2 * time.Millisecond,
+	}
+	bs := NewBrutalSender(10_000_000, false, nil)
+	bs.SetRTTStatsProvider(rtt)
+	now := monotime.Now()
+
+	// Seed a round boundary.
+	bs.OnPacketSent(now, 0, 1, 1200, true)
+	bs.OnCongestionEventEx(1200, now.Add(40*time.Millisecond),
+		[]congestion.AckedPacketInfo{{PacketNumber: 1, BytesAcked: 1200}}, nil)
+
+	// Send tiny app-limited trickle across several rounds.
+	tCur := now.Add(40 * time.Millisecond)
+	for r := 1; r <= 5; r++ {
+		pn := congestion.PacketNumber(10 + r)
+		bs.OnPacketSent(tCur, 0, pn, 1200, true)
+		tCur = tCur.Add(50 * time.Millisecond)
+		bs.OnCongestionEventEx(1200, tCur,
+			[]congestion.AckedPacketInfo{{PacketNumber: pn, BytesAcked: 1200}}, nil)
+	}
+	if bs.bwEst != 0 {
+		t.Fatalf("expected app-limited trickle not to seed bwEst, got %f", bs.bwEst)
+	}
+
+	// Competing flow temporarily spikes RTT; pacing rate must not collapse to trickle rate.
+	rtt.latest = 200 * time.Millisecond
+	rtt.smoothed = 200 * time.Millisecond
+	for r := 1; r <= 5; r++ {
+		pn := congestion.PacketNumber(50 + r)
+		bs.OnPacketSent(tCur, 0, pn, 1200, true)
+		tCur = tCur.Add(50 * time.Millisecond)
+		bs.OnCongestionEventEx(1200, tCur,
+			[]congestion.AckedPacketInfo{{PacketNumber: pn, BytesAcked: 1200}}, nil)
+	}
+	if pr := bs.pacingRate(); pr < 10_000_000 {
+		t.Fatalf("app-limited trickle collapsed pacingRate to %d", pr)
 	}
 }

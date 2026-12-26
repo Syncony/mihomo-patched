@@ -52,9 +52,11 @@ type BrutalSender struct {
 	drainRounds         int
 
 	// Smoothed delivered bandwidth (bytes/sec)
-	bwEst           float64
-	roundStartAt    monotime.Time
-	roundAckedBytes uint64
+	bwEst            float64
+	roundStartAt     monotime.Time
+	roundAckedBytes  uint64
+	roundSentBytes   uint64
+	roundMaxInFlight congestion.ByteCount
 
 	debug                 bool
 	logger                logger.Logger
@@ -140,6 +142,10 @@ func (b *BrutalSender) OnPacketSent(sentTime monotime.Time, bytesInFlight conges
 	if packetNumber > b.lastSentPacket {
 		b.lastSentPacket = packetNumber
 	}
+	b.roundSentBytes += uint64(bytes)
+	if inflight := bytesInFlight + bytes; inflight > b.roundMaxInFlight {
+		b.roundMaxInFlight = inflight
+	}
 }
 
 func (b *BrutalSender) OnPacketAcked(number congestion.PacketNumber, ackedBytes congestion.ByteCount,
@@ -167,6 +173,9 @@ func (b *BrutalSender) isQueueBuilding() bool {
 }
 
 func (b *BrutalSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, eventTime monotime.Time, ackedPackets []congestion.AckedPacketInfo, lostPackets []congestion.LostPacketInfo) {
+	if priorInFlight > b.roundMaxInFlight {
+		b.roundMaxInFlight = priorInFlight
+	}
 	if b.rttStats != nil {
 		if lr := b.rttStats.LatestRTT(); lr > 0 {
 			if b.minRTT <= 0 || lr < b.minRTT || (b.queuedRounds == 0 && eventTime.Sub(b.minRTTAt) > minRTTWindow) {
@@ -195,14 +204,22 @@ func (b *BrutalSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, e
 				dur := eventTime.Sub(b.roundStartAt)
 				if dur >= 10*time.Millisecond && dur <= maxRoundDur {
 					sample := float64(b.roundAckedBytes) / dur.Seconds()
-					if b.bwEst <= 0 {
-						b.bwEst = sample
-					} else {
+					appLimited := float64(b.roundSentBytes) < 0.75*float64(b.pacingRate())*dur.Seconds() &&
+						b.roundMaxInFlight < b.GetCongestionWindow()/2
+					if !appLimited {
+						if b.bwEst <= 0 {
+							b.bwEst = sample
+						} else {
+							b.bwEst = 0.75*b.bwEst + 0.25*sample
+						}
+					} else if b.bwEst > 0 && sample > b.bwEst {
 						b.bwEst = 0.75*b.bwEst + 0.25*sample
 					}
 				}
 			}
 			b.roundAckedBytes = 0
+			b.roundSentBytes = 0
+			b.roundMaxInFlight = 0
 			b.roundStartAt = eventTime
 			b.currentRoundTripEnd = b.lastSentPacket
 			if b.roundMinRTT > 0 {
@@ -286,6 +303,14 @@ func (b *BrutalSender) OnRetransmissionTimeout(packetsRetransmitted bool) {
 		b.lossAcked = 0
 		b.lossLost = 0
 		b.ackRate = 1.0
+		b.queuedRounds = 0
+		b.drainRounds = 0
+		b.bwEst = 0
+		b.roundMinRTT = 0
+		b.roundAckedBytes = 0
+		b.roundSentBytes = 0
+		b.roundMaxInFlight = 0
+		b.roundStartAt = 0
 	}
 }
 
