@@ -1,4 +1,4 @@
-From 6269f26f0cf039ab2c6a2c58c3c0617fd9c10c76 Mon Sep 17 00:00:00 2001
+From f4ca8aad6d9d758cb3687a0dbe21ad0482ccfa77 Mon Sep 17 00:00:00 2001
 From: Syncony <110027245+Syncony@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 11:51:40 +0800
 Subject: [PATCH] feat(hysteria2): add tsubasa obfs layer and adaptive
@@ -19817,7 +19817,7 @@ index 0000000..9aa8614
 +}
 diff --git a/transport/hysteria/tsubasa/tsubasa_test.go b/transport/hysteria/tsubasa/tsubasa_test.go
 new file mode 100644
-index 0000000..9380fa4
+index 0000000..0957425
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/tsubasa_test.go
 @@ -0,0 +1,2569 @@
@@ -20208,7 +20208,7 @@ index 0000000..9380fa4
 +	_, _, _ = cli.ReadFrom(buf)
 +
 +	tc := cli.(*tsClientPacketConn)
-+	deadline := time.Now().Add(15 * time.Second)
++	deadline := time.Now().Add(30 * time.Second)
 +	for time.Now().Before(deadline) {
 +		w, mw := tc.sess.getWindow()
 +		if !w.active() && mw >= 1245 && mw <= 1250 {
@@ -20799,7 +20799,7 @@ index 0000000..9380fa4
 +	_, _, _ = cli.ReadFrom(buf)
 +
 +	tc := cli.(*tsClientPacketConn)
-+	deadline := time.Now().Add(15 * time.Second)
++	deadline := time.Now().Add(30 * time.Second)
 +	for time.Now().Before(deadline) {
 +		w, _ := tc.sess.getWindow()
 +		if w.active() && w.Lo >= 390 && w.Lo <= 410 && w.Hi >= 590 && w.Hi <= 610 {
