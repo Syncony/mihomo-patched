@@ -1,16 +1,20 @@
-From 7aaddf2d46b2054199bfd2e2a8430a334076e238 Mon Sep 17 00:00:00 2001
+From 0d7e30ee3211ce9c2ea76017f1e54c513c7eefab Mon Sep 17 00:00:00 2001
 From: Syncony <110027245+Syncony@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 11:51:40 +0800
 Subject: [PATCH] feat(hysteria2): add tsubasa obfs layer and adaptive
  Brutal/BBR CC
 
 ---
- adapter/outbound/hysteria2.go                 |  239 +-
+ adapter/outbound/hysteria2.go                 |   11 +
  adapter/outbound/hysteria2_test.go            |   53 +
- listener/config/hysteria2.go                  |   10 +
- listener/inbound/hysteria2.go                 |   20 +
- listener/inbound/hysteria2_test.go            |   28 +
- listener/sing_hysteria2/server.go             |   80 +
+ adapter/outbound/hysteria2_tsubasa.go         |  267 +
+ listener/config/hysteria2.go                  |    1 +
+ listener/config/hysteria2_tsubasa.go          |   14 +
+ listener/inbound/hysteria2.go                 |    2 +
+ listener/inbound/hysteria2_tsubasa.go         |   31 +
+ listener/inbound/hysteria2_tsubasa_test.go    |  134 +
+ listener/sing_hysteria2/server.go             |   16 +-
+ listener/sing_hysteria2/server_tsubasa.go     |   98 +
  transport/hysteria/tsubasa/autowire.go        |  268 +
  transport/hysteria/tsubasa/batch_linux.go     |  126 +
  transport/hysteria/tsubasa/batch_other.go     |   24 +
@@ -18,10 +22,10 @@ Subject: [PATCH] feat(hysteria2): add tsubasa obfs layer and adaptive
  transport/hysteria/tsubasa/faketcp.go         | 1093 ++++
  transport/hysteria/tsubasa/faketcp_batch.go   |  349 ++
  transport/hysteria/tsubasa/faketcp_fw.go      |  206 +
- transport/hysteria/tsubasa/faketcp_linux.go   | 1757 +++++++
- .../hysteria/tsubasa/faketcp_linux_test.go    |   44 +
+ transport/hysteria/tsubasa/faketcp_linux.go   | 1759 +++++++
+ .../hysteria/tsubasa/faketcp_linux_test.go    |   59 +
  transport/hysteria/tsubasa/faketcp_other.go   |   38 +
- .../hysteria/tsubasa/faketcp_pieces_linux.go  |  322 ++
+ .../hysteria/tsubasa/faketcp_pieces_linux.go  |  328 ++
  transport/hysteria/tsubasa/faketcp_test.go    | 1069 ++++
  transport/hysteria/tsubasa/faketcp_track.go   |  102 +
  .../hysteria/tsubasa/faketcp_track_linux.go   |   30 +
@@ -42,17 +46,23 @@ Subject: [PATCH] feat(hysteria2): add tsubasa obfs layer and adaptive
  transport/hysteria/tsubasa/first_windows.go   |   37 +
  transport/hysteria/tsubasa/lengths.go         |  210 +
  transport/hysteria/tsubasa/proto.go           | 1436 +++++
- .../hysteria/tsubasa/tsubasa_312_test.go      |  739 +++
+ .../hysteria/tsubasa/tsubasa_312_test.go      |  777 +++
  transport/hysteria/tsubasa/tsubasa_test.go    | 2623 ++++++++++
  transport/tuic/common/congestion.go           |   12 +-
- transport/tuic/congestion_v2/bbr_312_test.go  |  142 +
- transport/tuic/congestion_v2/bbr_sender.go    | 1327 ++++-
+ transport/tuic/congestion_v2/bbr_312_test.go  |  198 +
+ transport/tuic/congestion_v2/bbr_adaptive.go  | 1359 +++++
+ transport/tuic/congestion_v2/bbr_sender.go    |  125 +-
  .../tuic/congestion_v2/bbr_sender_test.go     |  549 ++
  transport/tuic/congestion_v2/brutal.go        |  240 +-
  transport/tuic/congestion_v2/chance.go        |   75 +
  transport/tuic/congestion_v2/path_memory.go   |  179 +
- 46 files changed, 24818 insertions(+), 130 deletions(-)
+ 51 files changed, 25277 insertions(+), 142 deletions(-)
  create mode 100644 adapter/outbound/hysteria2_test.go
+ create mode 100644 adapter/outbound/hysteria2_tsubasa.go
+ create mode 100644 listener/config/hysteria2_tsubasa.go
+ create mode 100644 listener/inbound/hysteria2_tsubasa.go
+ create mode 100644 listener/inbound/hysteria2_tsubasa_test.go
+ create mode 100644 listener/sing_hysteria2/server_tsubasa.go
  create mode 100644 transport/hysteria/tsubasa/autowire.go
  create mode 100644 transport/hysteria/tsubasa/batch_linux.go
  create mode 100644 transport/hysteria/tsubasa/batch_other.go
@@ -87,109 +97,226 @@ Subject: [PATCH] feat(hysteria2): add tsubasa obfs layer and adaptive
  create mode 100644 transport/hysteria/tsubasa/tsubasa_312_test.go
  create mode 100644 transport/hysteria/tsubasa/tsubasa_test.go
  create mode 100644 transport/tuic/congestion_v2/bbr_312_test.go
+ create mode 100644 transport/tuic/congestion_v2/bbr_adaptive.go
  create mode 100644 transport/tuic/congestion_v2/bbr_sender_test.go
  create mode 100644 transport/tuic/congestion_v2/chance.go
  create mode 100644 transport/tuic/congestion_v2/path_memory.go
 
 diff --git a/adapter/outbound/hysteria2.go b/adapter/outbound/hysteria2.go
-index 4731611..6ad0fa7 100644
+index e2df262..cfee097 100644
 --- a/adapter/outbound/hysteria2.go
 +++ b/adapter/outbound/hysteria2.go
-@@ -7,14 +7,17 @@ import (
- 	"net"
- 	"net/netip"
- 	"strconv"
-+	"sync"
- 	"time"
- 
- 	N "github.com/metacubex/mihomo/common/net"
- 	"github.com/metacubex/mihomo/common/utils"
- 	"github.com/metacubex/mihomo/component/ca"
-+	"github.com/metacubex/mihomo/component/dialer"
- 	"github.com/metacubex/mihomo/component/resolver"
- 	C "github.com/metacubex/mihomo/constant"
- 	"github.com/metacubex/mihomo/log"
-+	"github.com/metacubex/mihomo/transport/hysteria/tsubasa"
- 	"github.com/metacubex/mihomo/transport/tuic/common"
- 
- 	"github.com/metacubex/http"
-@@ -50,6 +53,18 @@ type Hysteria2Option struct {
+@@ -51,6 +51,7 @@ type Hysteria2Option struct {
  	ObfsPassword      string     `proxy:"obfs-password,omitempty"`
  	ObfsMinPacketSize int        `proxy:"obfs-min-packet-size,omitempty"`
  	ObfsMaxPacketSize int        `proxy:"obfs-max-packet-size,omitempty"`
-+	ObfsPaths         int        `proxy:"obfs-paths,omitempty"`
-+	ObfsFEC           *bool      `proxy:"obfs-fec,omitempty"`
-+	ObfsFECGen        int        `proxy:"obfs-fec-gen,omitempty"`
-+	ObfsFECMin        int        `proxy:"obfs-fec-min,omitempty"`
-+	ObfsFECTarget     float64    `proxy:"obfs-fec-target,omitempty"`
-+	ObfsWindow        string     `proxy:"obfs-window,omitempty"`
-+	ObfsMTU           int        `proxy:"obfs-mtu,omitempty"`
-+	ObfsPorts         string     `proxy:"obfs-ports,omitempty"`
-+	ObfsPadFrac       float64    `proxy:"obfs-pad-frac,omitempty"`
-+	ObfsFakeTCP       bool       `proxy:"obfs-faketcp,omitempty"`
-+	ObfsFakeTCPAuto   bool       `proxy:"obfs-faketcp-auto,omitempty"`
-+	ObfsFakeTCPPorts  string     `proxy:"obfs-faketcp-ports,omitempty"`
++	Hysteria2TsubasaOption
  	SNI               string     `proxy:"sni,omitempty"`
  	ECHOpts           ECHOptions `proxy:"ech-opts,omitempty"`
  	SkipCertVerify    bool       `proxy:"skip-cert-verify,omitempty"`
-@@ -146,6 +161,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
- 	var salamanderPassword string
+@@ -148,6 +149,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
  	var geckoPassword string
  	var geckoMinPacketSize, geckoMaxPacketSize int
+ 	var webrtcSecret string
 +	var useTsubasaObfs bool
  	if len(option.Obfs) > 0 {
  		if option.ObfsPassword == "" {
  			return nil, errors.New("missing obfs password")
-@@ -157,6 +173,8 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
- 			geckoPassword = option.ObfsPassword
- 			geckoMinPacketSize = option.ObfsMinPacketSize
+@@ -161,6 +163,8 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
  			geckoMaxPacketSize = option.ObfsMaxPacketSize
+ 		case "webrtc":
+ 			webrtcSecret = webrtcobfs.DeriveSTUNSecret(option.ObfsPassword)
 +		case "tsubasa":
 +			useTsubasaObfs = true
  		default:
  			return nil, fmt.Errorf("unknown obfs type: %s", option.Obfs)
  		}
-@@ -203,6 +221,89 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
+@@ -207,6 +211,12 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
  		MaxStreamReceiveWindow:         option.MaxStreamReceiveWindow,
  		InitialConnectionReceiveWindow: option.InitialConnectionReceiveWindow,
  		MaxConnectionReceiveWindow:     option.MaxConnectionReceiveWindow,
 +		DisablePathMTUDiscovery:        useTsubasaObfs,
 +	}
 +
-+	var tsubasaOpts tsubasa.TsubasaOptions
-+	if useTsubasaObfs {
-+		if option.ObfsFakeTCP || option.ObfsFakeTCPAuto {
-+			tsubasaInitOnce.Do(func() {
-+				tsubasa.SetFakeTCPWarnLogger(log.Warnln)
-+				tsubasa.SetWinDivertSearchDir(C.Path.HomeDir())
-+			})
++	tsubasaState, err := newHysteria2TsubasaState(option, useTsubasaObfs)
++	if err != nil {
++		return nil, err
+ 	}
+ 
+ 	clientOptions := hysteria2.ClientOptions{
+@@ -242,6 +252,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
+ 					}), nil
+ 				})
+ 			}
++			dialer = tsubasaState.wrapDialer(dialer)
+ 			return common.DialQuic(ctx, addr, outbound.DialOptions(), dialer, tlsCfg, cfg, common.DialQuicOption{Early: early})
+ 		}),
+ 		SetBBRCongestion: func(quicConn *quic.Conn) {
+diff --git a/adapter/outbound/hysteria2_test.go b/adapter/outbound/hysteria2_test.go
+new file mode 100644
+index 0000000..7fb1c3e
+--- /dev/null
++++ b/adapter/outbound/hysteria2_test.go
+@@ -0,0 +1,53 @@
++package outbound
++
++import (
++	"net/netip"
++	"testing"
++
++	"github.com/metacubex/mihomo/component/dialer"
++)
++
++type stubInterfaceFinder struct {
++	name string
++}
++
++func (f stubInterfaceFinder) FindInterfaceName(netip.Addr) string {
++	return f.name
++}
++
++func TestResolveFakeTCPInterface(t *testing.T) {
++	origIface := dialer.DefaultInterface.Load()
++	origFinder := dialer.DefaultInterfaceFinder.Load()
++	defer func() {
++		dialer.DefaultInterface.Store(origIface)
++		dialer.DefaultInterfaceFinder.Store(origFinder)
++	}()
++
++	pub := netip.MustParseAddr("198.51.100.1")
++	loop := netip.MustParseAddr("127.0.0.1")
++
++	dialer.DefaultInterface.Store("")
++	dialer.DefaultInterfaceFinder.Store(nil)
++	if got := resolveFakeTCPInterface("", pub); got != "" {
++		t.Fatalf("empty fallback: got %q, want empty", got)
++	}
++
++	dialer.DefaultInterfaceFinder.Store(stubInterfaceFinder{name: "Ethernet"})
++	if got := resolveFakeTCPInterface("", pub); got != "Ethernet" {
++		t.Fatalf("finder fallback: got %q, want Ethernet", got)
++	}
++	if got := resolveFakeTCPInterface("", loop); got != "" {
++		t.Fatalf("loopback must bypass interface binding: got %q, want empty", got)
++	}
++
++	dialer.DefaultInterface.Store("WLAN")
++	if got := resolveFakeTCPInterface("", pub); got != "WLAN" {
++		t.Fatalf("DefaultInterface precedence: got %q, want WLAN", got)
++	}
++	if got := resolveFakeTCPInterface("ExplicitNIC", pub); got != "ExplicitNIC" {
++		t.Fatalf("optIface precedence: got %q, want ExplicitNIC", got)
++	}
++	if got := resolveFakeTCPInterface("ExplicitNIC", loop); got != "" {
++		t.Fatalf("loopback with optIface must return empty: got %q", got)
++	}
++}
+diff --git a/adapter/outbound/hysteria2_tsubasa.go b/adapter/outbound/hysteria2_tsubasa.go
+new file mode 100644
+index 0000000..58885a4
+--- /dev/null
++++ b/adapter/outbound/hysteria2_tsubasa.go
+@@ -0,0 +1,267 @@
++package outbound
++
++import (
++	"context"
++	"errors"
++	"net"
++	"net/netip"
++	"sync"
++
++	"github.com/metacubex/mihomo/component/dialer"
++	C "github.com/metacubex/mihomo/constant"
++	"github.com/metacubex/mihomo/log"
++	"github.com/metacubex/mihomo/transport/hysteria/tsubasa"
++	qtls "github.com/metacubex/sing-quic"
++)
++
++type Hysteria2TsubasaOption struct {
++	ObfsPaths        int     `proxy:"obfs-paths,omitempty"`
++	ObfsFEC          *bool   `proxy:"obfs-fec,omitempty"`
++	ObfsFECGen       int     `proxy:"obfs-fec-gen,omitempty"`
++	ObfsFECMin       int     `proxy:"obfs-fec-min,omitempty"`
++	ObfsFECTarget    float64 `proxy:"obfs-fec-target,omitempty"`
++	ObfsWindow       string  `proxy:"obfs-window,omitempty"`
++	ObfsMTU          int     `proxy:"obfs-mtu,omitempty"`
++	ObfsPorts        string  `proxy:"obfs-ports,omitempty"`
++	ObfsPadFrac      float64 `proxy:"obfs-pad-frac,omitempty"`
++	ObfsFakeTCP      bool    `proxy:"obfs-faketcp,omitempty"`
++	ObfsFakeTCPAuto  bool    `proxy:"obfs-faketcp-auto,omitempty"`
++	ObfsFakeTCPPorts string  `proxy:"obfs-faketcp-ports,omitempty"`
++}
++
++type hysteria2TsubasaState struct {
++	paths           int
++	disableDialPath bool
++	iface           string
++	mark            int
++	opts            tsubasa.TsubasaOptions
++}
++
++func newHysteria2TsubasaState(option Hysteria2Option, useTsubasa bool) (*hysteria2TsubasaState, error) {
++	if !useTsubasa {
++		return nil, nil
++	}
++	if option.ObfsFakeTCP || option.ObfsFakeTCPAuto {
++		tsubasaInitOnce.Do(func() {
++			tsubasa.SetFakeTCPWarnLogger(log.Warnln)
++			tsubasa.SetWinDivertSearchDir(C.Path.HomeDir())
++		})
++	}
++	tsubasaOpts := tsubasa.TsubasaOptions{
++		Password:  option.ObfsPassword,
++		FEC:       option.ObfsFEC,
++		FECGen:    option.ObfsFECGen,
++		FECMin:    option.ObfsFECMin,
++		FECTarget: option.ObfsFECTarget,
++		Window:    option.ObfsWindow,
++		MTU:       option.ObfsMTU,
++		Ports:     option.ObfsPorts,
++		PadFrac:   option.ObfsPadFrac,
++	}
++	if option.ObfsFakeTCP && option.ObfsFakeTCPAuto {
++		return nil, errors.New("obfs-faketcp and obfs-faketcp-auto cannot be used together")
++	}
++	if option.ObfsFakeTCP {
++		if option.DialerProxy != "" {
++			return nil, errors.New("obfs-faketcp cannot be used with dialer-proxy")
 +		}
-+		tsubasaOpts = tsubasa.TsubasaOptions{
-+			Password:  option.ObfsPassword,
-+			FEC:       option.ObfsFEC,
-+			FECGen:    option.ObfsFECGen,
-+			FECMin:    option.ObfsFECMin,
-+			FECTarget: option.ObfsFECTarget,
-+			Window:    option.ObfsWindow,
-+			MTU:       option.ObfsMTU,
-+			Ports:     option.ObfsPorts,
-+			PadFrac:   option.ObfsPadFrac,
++		if option.RealmOpts.Enable {
++			return nil, errors.New("obfs-faketcp cannot be used with realm")
 +		}
-+		if option.ObfsFakeTCP && option.ObfsFakeTCPAuto {
-+			return nil, errors.New("obfs-faketcp and obfs-faketcp-auto cannot be used together")
++		tsubasaOpts.FakeTCP = true
++		tsubasaOpts.FakeTCPPorts = option.ObfsFakeTCPPorts
++		if err := tsubasa.ValidateTsubasaOptions(tsubasaOpts); err != nil {
++			return nil, err
 +		}
-+		if option.ObfsFakeTCP {
-+			if option.DialerProxy != "" {
-+				return nil, errors.New("obfs-faketcp cannot be used with dialer-proxy")
++		optIface := option.Interface
++		optMark := option.RoutingMark
++		tsubasaOpts.WayOut = func(remote net.Addr) (netip.Addr, bool) {
++			iface := resolveFakeTCPInterface(optIface, remoteAddrIP(remote))
++			mark := optMark
++			if mark == 0 {
++				mark = int(dialer.DefaultRoutingMark.Load())
 +			}
-+			if option.RealmOpts.Enable {
-+				return nil, errors.New("obfs-faketcp cannot be used with realm")
-+			}
-+			tsubasaOpts.FakeTCP = true
-+			tsubasaOpts.FakeTCPPorts = option.ObfsFakeTCPPorts
-+			if err := tsubasa.ValidateTsubasaOptions(tsubasaOpts); err != nil {
-+				return nil, err
-+			}
++			return tsubasa.FakeTCPWayOut(remote, iface, mark)
++		}
++	} else if option.ObfsFakeTCPAuto {
++		if option.DialerProxy != "" {
++			return nil, errors.New("obfs-faketcp-auto cannot be used with dialer-proxy")
++		}
++		if option.RealmOpts.Enable {
++			return nil, errors.New("obfs-faketcp-auto cannot be used with realm")
++		}
++		tsubasaOpts.FakeTCPAuto = true
++		tsubasaOpts.FakeTCPPorts = option.ObfsFakeTCPPorts
++		if err := tsubasa.ValidateTsubasaOptions(tsubasaOpts); err != nil {
++			return nil, err
++		}
++		if option.DialerForAPI != nil {
++			tsubasaOpts.WayOut = func(net.Addr) (netip.Addr, bool) { return netip.Addr{}, false }
++		} else {
 +			optIface := option.Interface
 +			optMark := option.RoutingMark
 +			tsubasaOpts.WayOut = func(remote net.Addr) (netip.Addr, bool) {
@@ -200,80 +327,45 @@ index 4731611..6ad0fa7 100644
 +				}
 +				return tsubasa.FakeTCPWayOut(remote, iface, mark)
 +			}
-+		} else if option.ObfsFakeTCPAuto {
-+			if option.DialerProxy != "" {
-+				return nil, errors.New("obfs-faketcp-auto cannot be used with dialer-proxy")
-+			}
-+			if option.RealmOpts.Enable {
-+				return nil, errors.New("obfs-faketcp-auto cannot be used with realm")
-+			}
-+			tsubasaOpts.FakeTCPAuto = true
-+			tsubasaOpts.FakeTCPPorts = option.ObfsFakeTCPPorts
-+			if err := tsubasa.ValidateTsubasaOptions(tsubasaOpts); err != nil {
-+				return nil, err
-+			}
-+			if option.DialerForAPI != nil {
-+				tsubasaOpts.WayOut = func(net.Addr) (netip.Addr, bool) { return netip.Addr{}, false }
-+			} else {
-+				optIface := option.Interface
-+				optMark := option.RoutingMark
-+				tsubasaOpts.WayOut = func(remote net.Addr) (netip.Addr, bool) {
-+					iface := resolveFakeTCPInterface(optIface, remoteAddrIP(remote))
-+					mark := optMark
-+					if mark == 0 {
-+						mark = int(dialer.DefaultRoutingMark.Load())
-+					}
-+					return tsubasa.FakeTCPWayOut(remote, iface, mark)
-+				}
-+			}
-+		} else if option.DialerProxy != "" || option.Interface != "" || option.RoutingMark != 0 || option.DialerForAPI != nil {
-+			tsubasaOpts.WayOut = func(net.Addr) (netip.Addr, bool) { return netip.Addr{}, false }
-+		} else {
-+			tsubasaOpts.WayOut = func(remote net.Addr) (netip.Addr, bool) {
-+				if dialer.DefaultInterface.Load() != "" || dialer.DefaultRoutingMark.Load() != 0 {
-+					return netip.Addr{}, false
-+				}
-+				return tsubasa.DefaultWayOut(remote)
-+			}
 +		}
- 	}
- 
- 	clientOptions := hysteria2.ClientOptions{
-@@ -221,12 +322,28 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
- 		UdpMTU:             option.UdpMTU,
- 		ServerAddress:      M.ParseSocksaddr(addr),
- 		PacketListener:     outbound.dialer,
--		QuicDialer: qtls.QuicDialerFunc(func(ctx context.Context, addr string, dialer qtls.PacketDialer, tlsCfg *tls.Config, cfg *quic.Config, early bool) (net.PacketConn, *quic.Conn, error) {
-+		QuicDialer: qtls.QuicDialerFunc(func(ctx context.Context, addr string, pDialer qtls.PacketDialer, tlsCfg *tls.Config, cfg *quic.Config, early bool) (net.PacketConn, *quic.Conn, error) {
- 			err := echConfig.ClientHandle(ctx, tlsCfg)
- 			if err != nil {
- 				return nil, nil, err
- 			}
--			return common.DialQuic(ctx, addr, outbound.DialOptions(), dialer, tlsCfg, cfg, common.DialQuicOption{Early: early})
-+			if useTsubasaObfs {
-+				paths := option.ObfsPaths
-+				disableDialPath := false
-+				if option.RealmOpts.Enable {
-+					paths = 1
-+					disableDialPath = true
-+				}
-+				pDialer = &tsubasaPacketDialer{
-+					inner:           pDialer,
-+					paths:           paths,
-+					disableDialPath: disableDialPath,
-+					iface:           option.Interface,
-+					mark:            option.RoutingMark,
-+					opts:            tsubasaOpts,
-+				}
++	} else if option.DialerProxy != "" || option.Interface != "" || option.RoutingMark != 0 || option.DialerForAPI != nil {
++		tsubasaOpts.WayOut = func(net.Addr) (netip.Addr, bool) { return netip.Addr{}, false }
++	} else {
++		tsubasaOpts.WayOut = func(remote net.Addr) (netip.Addr, bool) {
++			if dialer.DefaultInterface.Load() != "" || dialer.DefaultRoutingMark.Load() != 0 {
++				return netip.Addr{}, false
 +			}
-+			return common.DialQuic(ctx, addr, outbound.DialOptions(), pDialer, tlsCfg, cfg, common.DialQuicOption{Early: early})
- 		}),
- 		SetBBRCongestion: func(quicConn *quic.Conn) {
- 			common.SetCongestionController(quicConn, "bbr", option.CWND, option.BBRProfile)
-@@ -319,3 +436,121 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
- 
- 	return outbound, nil
- }
++			return tsubasa.DefaultWayOut(remote)
++		}
++	}
++	paths := option.ObfsPaths
++	disableDialPath := false
++	if option.RealmOpts.Enable {
++		paths = 1
++		disableDialPath = true
++	}
++	return &hysteria2TsubasaState{
++		paths:           paths,
++		disableDialPath: disableDialPath,
++		iface:           option.Interface,
++		mark:            option.RoutingMark,
++		opts:            tsubasaOpts,
++	}, nil
++}
++
++func (s *hysteria2TsubasaState) wrapDialer(d qtls.PacketDialer) qtls.PacketDialer {
++	if s == nil {
++		return d
++	}
++	return &tsubasaPacketDialer{
++		inner:           d,
++		paths:           s.paths,
++		disableDialPath: s.disableDialPath,
++		iface:           s.iface,
++		mark:            s.mark,
++		opts:            s.opts,
++	}
++}
 +
 +func remoteAddrIP(remote net.Addr) netip.Addr {
 +	if remote == nil {
@@ -392,227 +484,270 @@ index 4731611..6ad0fa7 100644
 +	}
 +	return wrapped, nil
 +}
-diff --git a/adapter/outbound/hysteria2_test.go b/adapter/outbound/hysteria2_test.go
-new file mode 100644
-index 0000000..7fb1c3e
---- /dev/null
-+++ b/adapter/outbound/hysteria2_test.go
-@@ -0,0 +1,53 @@
-+package outbound
-+
-+import (
-+	"net/netip"
-+	"testing"
-+
-+	"github.com/metacubex/mihomo/component/dialer"
-+)
-+
-+type stubInterfaceFinder struct {
-+	name string
-+}
-+
-+func (f stubInterfaceFinder) FindInterfaceName(netip.Addr) string {
-+	return f.name
-+}
-+
-+func TestResolveFakeTCPInterface(t *testing.T) {
-+	origIface := dialer.DefaultInterface.Load()
-+	origFinder := dialer.DefaultInterfaceFinder.Load()
-+	defer func() {
-+		dialer.DefaultInterface.Store(origIface)
-+		dialer.DefaultInterfaceFinder.Store(origFinder)
-+	}()
-+
-+	pub := netip.MustParseAddr("198.51.100.1")
-+	loop := netip.MustParseAddr("127.0.0.1")
-+
-+	dialer.DefaultInterface.Store("")
-+	dialer.DefaultInterfaceFinder.Store(nil)
-+	if got := resolveFakeTCPInterface("", pub); got != "" {
-+		t.Fatalf("empty fallback: got %q, want empty", got)
-+	}
-+
-+	dialer.DefaultInterfaceFinder.Store(stubInterfaceFinder{name: "Ethernet"})
-+	if got := resolveFakeTCPInterface("", pub); got != "Ethernet" {
-+		t.Fatalf("finder fallback: got %q, want Ethernet", got)
-+	}
-+	if got := resolveFakeTCPInterface("", loop); got != "" {
-+		t.Fatalf("loopback must bypass interface binding: got %q, want empty", got)
-+	}
-+
-+	dialer.DefaultInterface.Store("WLAN")
-+	if got := resolveFakeTCPInterface("", pub); got != "WLAN" {
-+		t.Fatalf("DefaultInterface precedence: got %q, want WLAN", got)
-+	}
-+	if got := resolveFakeTCPInterface("ExplicitNIC", pub); got != "ExplicitNIC" {
-+		t.Fatalf("optIface precedence: got %q, want ExplicitNIC", got)
-+	}
-+	if got := resolveFakeTCPInterface("ExplicitNIC", loop); got != "" {
-+		t.Fatalf("loopback with optIface must return empty: got %q", got)
-+	}
-+}
 diff --git a/listener/config/hysteria2.go b/listener/config/hysteria2.go
-index 16a3ce8..1f9d8b4 100644
+index 16a3ce8..520769c 100644
 --- a/listener/config/hysteria2.go
 +++ b/listener/config/hysteria2.go
-@@ -14,6 +14,16 @@ type Hysteria2Server struct {
+@@ -14,6 +14,7 @@ type Hysteria2Server struct {
  	ObfsPassword          string            `yaml:"obfs-password" json:"obfs-password,omitempty"`
  	ObfsMinPacketSize     int               `yaml:"obfs-min-packet-size" json:"obfs-min-packet-size,omitempty"`
  	ObfsMaxPacketSize     int               `yaml:"obfs-max-packet-size" json:"obfs-max-packet-size,omitempty"`
-+	ObfsFEC               *bool             `yaml:"obfs-fec" json:"obfs-fec,omitempty"`
-+	ObfsFECGen            int               `yaml:"obfs-fec-gen" json:"obfs-fec-gen,omitempty"`
-+	ObfsFECMin            int               `yaml:"obfs-fec-min" json:"obfs-fec-min,omitempty"`
-+	ObfsFECTarget         float64           `yaml:"obfs-fec-target" json:"obfs-fec-target,omitempty"`
-+	ObfsWindow            string            `yaml:"obfs-window" json:"obfs-window,omitempty"`
-+	ObfsMTU               int               `yaml:"obfs-mtu" json:"obfs-mtu,omitempty"`
-+	ObfsPorts             string            `yaml:"obfs-ports" json:"obfs-ports,omitempty"`
-+	ObfsMaxRate           string            `yaml:"obfs-max-rate" json:"obfs-max-rate,omitempty"`
-+	ObfsPadFrac           float64           `yaml:"obfs-pad-frac" json:"obfs-pad-frac,omitempty"`
-+	ObfsFakeTCP           bool              `yaml:"obfs-faketcp" json:"obfs-faketcp,omitempty"`
++	Hysteria2TsubasaServer `yaml:",inline"`
  	Certificate           string            `yaml:"certificate" json:"certificate"`
  	PrivateKey            string            `yaml:"private-key" json:"private-key"`
  	ClientAuthType        string            `yaml:"client-auth-type" json:"client-auth-type,omitempty"`
+diff --git a/listener/config/hysteria2_tsubasa.go b/listener/config/hysteria2_tsubasa.go
+new file mode 100644
+index 0000000..5af7165
+--- /dev/null
++++ b/listener/config/hysteria2_tsubasa.go
+@@ -0,0 +1,14 @@
++package config
++
++type Hysteria2TsubasaServer struct {
++	ObfsFEC       *bool   `yaml:"obfs-fec" json:"obfs-fec,omitempty"`
++	ObfsFECGen    int     `yaml:"obfs-fec-gen" json:"obfs-fec-gen,omitempty"`
++	ObfsFECMin    int     `yaml:"obfs-fec-min" json:"obfs-fec-min,omitempty"`
++	ObfsFECTarget float64 `yaml:"obfs-fec-target" json:"obfs-fec-target,omitempty"`
++	ObfsWindow    string  `yaml:"obfs-window" json:"obfs-window,omitempty"`
++	ObfsMTU       int     `yaml:"obfs-mtu" json:"obfs-mtu,omitempty"`
++	ObfsPorts     string  `yaml:"obfs-ports" json:"obfs-ports,omitempty"`
++	ObfsMaxRate   string  `yaml:"obfs-max-rate" json:"obfs-max-rate,omitempty"`
++	ObfsPadFrac   float64 `yaml:"obfs-pad-frac" json:"obfs-pad-frac,omitempty"`
++	ObfsFakeTCP   bool    `yaml:"obfs-faketcp" json:"obfs-faketcp,omitempty"`
++}
 diff --git a/listener/inbound/hysteria2.go b/listener/inbound/hysteria2.go
-index dcf315e..c1f8887 100644
+index dcf315e..924abf3 100644
 --- a/listener/inbound/hysteria2.go
 +++ b/listener/inbound/hysteria2.go
-@@ -16,6 +16,16 @@ type Hysteria2Option struct {
+@@ -16,6 +16,7 @@ type Hysteria2Option struct {
  	ObfsPassword          string            `inbound:"obfs-password,omitempty"`
  	ObfsMinPacketSize     int               `inbound:"obfs-min-packet-size,omitempty"`
  	ObfsMaxPacketSize     int               `inbound:"obfs-max-packet-size,omitempty"`
-+	ObfsFEC               *bool             `inbound:"obfs-fec,omitempty"`
-+	ObfsFECGen            int               `inbound:"obfs-fec-gen,omitempty"`
-+	ObfsFECMin            int               `inbound:"obfs-fec-min,omitempty"`
-+	ObfsFECTarget         float64           `inbound:"obfs-fec-target,omitempty"`
-+	ObfsWindow            string            `inbound:"obfs-window,omitempty"`
-+	ObfsMTU               int               `inbound:"obfs-mtu,omitempty"`
-+	ObfsPorts             string            `inbound:"obfs-ports,omitempty"`
-+	ObfsMaxRate           string            `inbound:"obfs-max-rate,omitempty"`
-+	ObfsPadFrac           float64           `inbound:"obfs-pad-frac,omitempty"`
-+	ObfsFakeTCP           bool              `inbound:"obfs-faketcp,omitempty"`
++	Hysteria2TsubasaOption
  	Certificate           string            `inbound:"certificate"`
  	PrivateKey            string            `inbound:"private-key"`
  	ClientAuthType        string            `inbound:"client-auth-type,omitempty"`
-@@ -104,6 +114,16 @@ func NewHysteria2(options *Hysteria2Option) (*Hysteria2, error) {
+@@ -104,6 +105,7 @@ func NewHysteria2(options *Hysteria2Option) (*Hysteria2, error) {
  			ObfsPassword:          options.ObfsPassword,
  			ObfsMinPacketSize:     options.ObfsMinPacketSize,
  			ObfsMaxPacketSize:     options.ObfsMaxPacketSize,
-+			ObfsFEC:               options.ObfsFEC,
-+			ObfsFECGen:            options.ObfsFECGen,
-+			ObfsFECMin:            options.ObfsFECMin,
-+			ObfsFECTarget:         options.ObfsFECTarget,
-+			ObfsWindow:            options.ObfsWindow,
-+			ObfsMTU:               options.ObfsMTU,
-+			ObfsPorts:             options.ObfsPorts,
-+			ObfsMaxRate:           options.ObfsMaxRate,
-+			ObfsPadFrac:           options.ObfsPadFrac,
-+			ObfsFakeTCP:           options.ObfsFakeTCP,
++			Hysteria2TsubasaServer: options.Hysteria2TsubasaOption.Build(),
  			Certificate:           options.Certificate,
  			PrivateKey:            options.PrivateKey,
  			ClientAuthType:        options.ClientAuthType,
-diff --git a/listener/inbound/hysteria2_test.go b/listener/inbound/hysteria2_test.go
-index 6b4f99c..94d8d15 100644
---- a/listener/inbound/hysteria2_test.go
-+++ b/listener/inbound/hysteria2_test.go
-@@ -146,3 +146,31 @@ func TestInboundHysteria2_Brutal(t *testing.T) {
- 	}
- 	testInboundHysteria2TLS(t, inboundOptions, outboundOptions)
- }
+diff --git a/listener/inbound/hysteria2_tsubasa.go b/listener/inbound/hysteria2_tsubasa.go
+new file mode 100644
+index 0000000..2dd86bc
+--- /dev/null
++++ b/listener/inbound/hysteria2_tsubasa.go
+@@ -0,0 +1,31 @@
++package inbound
++
++import LC "github.com/metacubex/mihomo/listener/config"
++
++type Hysteria2TsubasaOption struct {
++	ObfsFEC       *bool   `inbound:"obfs-fec,omitempty"`
++	ObfsFECGen    int     `inbound:"obfs-fec-gen,omitempty"`
++	ObfsFECMin    int     `inbound:"obfs-fec-min,omitempty"`
++	ObfsFECTarget float64 `inbound:"obfs-fec-target,omitempty"`
++	ObfsWindow    string  `inbound:"obfs-window,omitempty"`
++	ObfsMTU       int     `inbound:"obfs-mtu,omitempty"`
++	ObfsPorts     string  `inbound:"obfs-ports,omitempty"`
++	ObfsMaxRate   string  `inbound:"obfs-max-rate,omitempty"`
++	ObfsPadFrac   float64 `inbound:"obfs-pad-frac,omitempty"`
++	ObfsFakeTCP   bool    `inbound:"obfs-faketcp,omitempty"`
++}
++
++func (o Hysteria2TsubasaOption) Build() LC.Hysteria2TsubasaServer {
++	return LC.Hysteria2TsubasaServer{
++		ObfsFEC:       o.ObfsFEC,
++		ObfsFECGen:    o.ObfsFECGen,
++		ObfsFECMin:    o.ObfsFECMin,
++		ObfsFECTarget: o.ObfsFECTarget,
++		ObfsWindow:    o.ObfsWindow,
++		ObfsMTU:       o.ObfsMTU,
++		ObfsPorts:     o.ObfsPorts,
++		ObfsMaxRate:   o.ObfsMaxRate,
++		ObfsPadFrac:   o.ObfsPadFrac,
++		ObfsFakeTCP:   o.ObfsFakeTCP,
++	}
++}
+diff --git a/listener/inbound/hysteria2_tsubasa_test.go b/listener/inbound/hysteria2_tsubasa_test.go
+new file mode 100644
+index 0000000..6db658c
+--- /dev/null
++++ b/listener/inbound/hysteria2_tsubasa_test.go
+@@ -0,0 +1,134 @@
++package inbound_test
++
++import (
++	"encoding/json"
++	"testing"
++
++	"github.com/metacubex/mihomo/adapter/outbound"
++	"github.com/metacubex/mihomo/common/structure"
++	LC "github.com/metacubex/mihomo/listener/config"
++	"github.com/metacubex/mihomo/listener/inbound"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	"go.yaml.in/yaml/v3"
++)
 +
 +func TestInboundHysteria2_Tsubasa(t *testing.T) {
 +	fecOff := false
 +	inboundOptions := inbound.Hysteria2Option{
-+		Certificate:   tlsCertificate,
-+		PrivateKey:    tlsPrivateKey,
-+		Obfs:          "tsubasa",
-+		ObfsPassword:  userUUID,
-+		ObfsFEC:       &fecOff,
-+		ObfsFECGen:    10,
-+		ObfsFECMin:    1,
-+		ObfsFECTarget: 0.002,
-+		ObfsWindow:    "none",
-+		ObfsMTU:       1350,
++		Certificate:  tlsCertificate,
++		PrivateKey:   tlsPrivateKey,
++		Obfs:         "tsubasa",
++		ObfsPassword: userUUID,
++		Hysteria2TsubasaOption: inbound.Hysteria2TsubasaOption{
++			ObfsFEC:       &fecOff,
++			ObfsFECGen:    10,
++			ObfsFECMin:    1,
++			ObfsFECTarget: 0.002,
++			ObfsWindow:    "none",
++			ObfsMTU:       1350,
++		},
 +	}
 +	outboundOptions := outbound.Hysteria2Option{
-+		Fingerprint:   tlsFingerprint,
-+		Obfs:          "tsubasa",
-+		ObfsPassword:  userUUID,
-+		ObfsFEC:       &fecOff,
-+		ObfsFECGen:    10,
-+		ObfsFECMin:    1,
-+		ObfsFECTarget: 0.002,
-+		ObfsWindow:    "none",
-+		ObfsMTU:       1350,
++		Fingerprint:  tlsFingerprint,
++		Obfs:         "tsubasa",
++		ObfsPassword: userUUID,
++		Hysteria2TsubasaOption: outbound.Hysteria2TsubasaOption{
++			ObfsFEC:       &fecOff,
++			ObfsFECGen:    10,
++			ObfsFECMin:    1,
++			ObfsFECTarget: 0.002,
++			ObfsWindow:    "none",
++			ObfsMTU:       1350,
++		},
 +	}
 +	testInboundHysteria2TLS(t, inboundOptions, outboundOptions)
 +}
++
++func TestHysteria2TsubasaConfigDecode(t *testing.T) {
++	rawYAML := `
++enable: true
++listen: 127.0.0.1:443
++obfs: tsubasa
++obfs-password: secret
++obfs-fec: false
++obfs-fec-gen: 12
++obfs-fec-min: 2
++obfs-fec-target: 0.005
++obfs-window: auto
++obfs-mtu: 1400
++obfs-ports: 20000-20010
++obfs-max-rate: 100M
++obfs-pad-frac: 0.1
++obfs-faketcp: true
++`
++	var srv LC.Hysteria2Server
++	require.NoError(t, yaml.Unmarshal([]byte(rawYAML), &srv))
++	require.NotNil(t, srv.ObfsFEC)
++	assert.False(t, *srv.ObfsFEC)
++	assert.Equal(t, 12, srv.ObfsFECGen)
++	assert.Equal(t, 2, srv.ObfsFECMin)
++	assert.Equal(t, 0.005, srv.ObfsFECTarget)
++	assert.Equal(t, "auto", srv.ObfsWindow)
++	assert.Equal(t, 1400, srv.ObfsMTU)
++	assert.Equal(t, "20000-20010", srv.ObfsPorts)
++	assert.Equal(t, "100M", srv.ObfsMaxRate)
++	assert.Equal(t, 0.1, srv.ObfsPadFrac)
++	assert.True(t, srv.ObfsFakeTCP)
++
++	rawJSON, err := json.Marshal(srv)
++	require.NoError(t, err)
++	var srv2 LC.Hysteria2Server
++	require.NoError(t, json.Unmarshal(rawJSON, &srv2))
++	assert.Equal(t, srv.Hysteria2TsubasaServer, srv2.Hysteria2TsubasaServer)
++
++	inDec := structure.NewDecoder(structure.Option{TagName: "inbound", WeaklyTypedInput: true})
++	var inOpt inbound.Hysteria2Option
++	require.NoError(t, inDec.Decode(map[string]any{
++		"name":            "hy2-in",
++		"certificate":     "cert.pem",
++		"private-key":     "key.pem",
++		"obfs":            "tsubasa",
++		"obfs-password":   "secret",
++		"obfs-fec":        false,
++		"obfs-fec-gen":    12,
++		"obfs-fec-min":    2,
++		"obfs-fec-target": 0.005,
++		"obfs-window":     "auto",
++		"obfs-mtu":        1400,
++		"obfs-ports":      "20000-20010",
++		"obfs-max-rate":   "100M",
++		"obfs-pad-frac":   0.1,
++		"obfs-faketcp":    true,
++	}, &inOpt))
++	assert.Equal(t, srv.Hysteria2TsubasaServer, inOpt.Hysteria2TsubasaOption.Build())
++
++	outDec := structure.NewDecoder(structure.Option{TagName: "proxy", WeaklyTypedInput: true})
++	var outOpt outbound.Hysteria2Option
++	require.NoError(t, outDec.Decode(map[string]any{
++		"name":               "hy2-out",
++		"server":             "127.0.0.1",
++		"port":               443,
++		"password":           "pw",
++		"obfs":               "tsubasa",
++		"obfs-password":      "secret",
++		"obfs-paths":         3,
++		"obfs-fec":           false,
++		"obfs-fec-gen":       12,
++		"obfs-fec-min":       2,
++		"obfs-fec-target":    0.005,
++		"obfs-window":        "auto",
++		"obfs-mtu":           1400,
++		"obfs-ports":         "20000-20010",
++		"obfs-pad-frac":      0.1,
++		"obfs-faketcp":       true,
++		"obfs-faketcp-auto":  false,
++		"obfs-faketcp-ports": "40000-40010",
++	}, &outOpt))
++	assert.Equal(t, 3, outOpt.ObfsPaths)
++	require.NotNil(t, outOpt.ObfsFEC)
++	assert.False(t, *outOpt.ObfsFEC)
++	assert.Equal(t, 12, outOpt.ObfsFECGen)
++	assert.Equal(t, "40000-40010", outOpt.ObfsFakeTCPPorts)
++	assert.True(t, outOpt.ObfsFakeTCP)
++}
 diff --git a/listener/sing_hysteria2/server.go b/listener/sing_hysteria2/server.go
-index 08f9cbc..f4a96f3 100644
+index 7eb8f64..07e1a46 100644
 --- a/listener/sing_hysteria2/server.go
 +++ b/listener/sing_hysteria2/server.go
-@@ -22,6 +22,7 @@ import (
- 	"github.com/metacubex/mihomo/listener/sing"
- 	"github.com/metacubex/mihomo/log"
- 	"github.com/metacubex/mihomo/ntp"
-+	"github.com/metacubex/mihomo/transport/hysteria/tsubasa"
- 	"github.com/metacubex/mihomo/transport/tuic/common"
- 
- 	"github.com/metacubex/http"
-@@ -102,6 +103,7 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
- 	var salamanderPassword string
+@@ -104,6 +104,7 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
  	var geckoPassword string
  	var geckoMinPacketSize, geckoMaxPacketSize int
+ 	var webrtcSecret string
 +	var useTsubasaObfs bool
  	if len(config.Obfs) > 0 {
  		if config.ObfsPassword == "" {
  			return nil, errors.New("missing obfs password")
-@@ -113,6 +115,8 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
- 			geckoPassword = config.ObfsPassword
- 			geckoMinPacketSize = config.ObfsMinPacketSize
+@@ -117,6 +118,8 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
  			geckoMaxPacketSize = config.ObfsMaxPacketSize
+ 		case "webrtc":
+ 			webrtcSecret = webrtcobfs.DeriveSTUNSecret(config.ObfsPassword)
 +		case "tsubasa":
 +			useTsubasaObfs = true
  		default:
  			return nil, fmt.Errorf("unknown obfs type: %s", config.Obfs)
  		}
-@@ -211,6 +215,36 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
+@@ -215,6 +218,12 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
  		MaxStreamReceiveWindow:         config.MaxStreamReceiveWindow,
  		InitialConnectionReceiveWindow: config.InitialConnectionReceiveWindow,
  		MaxConnectionReceiveWindow:     config.MaxConnectionReceiveWindow,
 +		DisablePathMTUDiscovery:        useTsubasaObfs,
 +	}
 +
-+	var tsubasaOpts tsubasa.TsubasaOptions
-+	var obfsWrapper func(net.PacketConn) (net.PacketConn, error)
-+	if useTsubasaObfs {
-+		tsubasaOpts = tsubasa.TsubasaOptions{
-+			Password:  config.ObfsPassword,
-+			FEC:       config.ObfsFEC,
-+			FECGen:    config.ObfsFECGen,
-+			FECMin:    config.ObfsFECMin,
-+			FECTarget: config.ObfsFECTarget,
-+			Window:    config.ObfsWindow,
-+			MTU:       config.ObfsMTU,
-+			Ports:     config.ObfsPorts,
-+			MaxRate:   config.ObfsMaxRate,
-+			PadFrac:   config.ObfsPadFrac,
-+			FakeTCP:   config.ObfsFakeTCP,
-+		}
-+		if err := tsubasa.ValidateTsubasaOptions(tsubasaOpts); err != nil {
-+			return nil, err
-+		}
-+		if realmOptions != nil {
-+			if tsubasaOpts.FakeTCP {
-+				return nil, errors.New("obfs-faketcp cannot be used with realm")
-+			}
-+			obfsWrapper = func(conn net.PacketConn) (net.PacketConn, error) {
-+				return tsubasa.WrapServerPacketConnTsubasa(conn, tsubasaOpts)
-+			}
-+		}
++	tsubasaCfg, obfsWrapper, err := newServerTsubasaConfig(config, useTsubasaObfs, realmOptions != nil)
++	if err != nil {
++		return nil, err
  	}
  
  	service, err := hysteria2.NewService[string](hysteria2.ServiceOptions{
-@@ -230,6 +264,7 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
+@@ -234,6 +243,7 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
  		MasqueradeHandler:     masqueradeHandler,
  		UdpMTU:                config.UdpMTU,
  		RealmOptions:          realmOptions,
@@ -620,65 +755,130 @@ index 08f9cbc..f4a96f3 100644
  		SetBBRCongestion: func(quicConn *quic.Conn) {
  			common.SetCongestionController(quicConn, "bbr", config.CWND, config.BBRProfile)
  		},
-@@ -246,6 +281,47 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
+@@ -250,6 +260,10 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
  	}
  	service.UpdateUsers(userNameList, userPasswordList)
  
-+	if useTsubasaObfs && realmOptions == nil {
-+		addrs := strings.Split(config.Listen, ",")
-+		conns := make([]net.PacketConn, 0, len(addrs)+1)
-+		for _, addr := range addrs {
-+			ul, err := lc.ListenPacket(context.Background(), "udp", addr)
-+			if err != nil {
-+				for _, opened := range conns {
-+					_ = opened.Close()
-+				}
-+				return nil, err
-+			}
-+			if err := sockopt.UDPReuseaddr(ul); err != nil {
-+				log.Warnln("Failed to Reuse UDP Address: %s", err)
-+			}
-+			conns = append(conns, ul)
-+		}
-+		if tsubasaOpts.FakeTCP {
-+			ftcpConn, err := tsubasa.ListenFakeTCPServerMulti(addrs, tsubasaOpts.Ports)
-+			if err != nil {
-+				for _, opened := range conns {
-+					_ = opened.Close()
-+				}
-+				return nil, err
-+			}
-+			conns = append(conns, ftcpConn)
-+		}
-+		wrapped, err := tsubasa.WrapServerMultiPacketConnTsubasa(conns, tsubasaOpts)
-+		if err != nil {
-+			for _, opened := range conns {
-+				_ = opened.Close()
-+			}
-+			return nil, err
-+		}
-+		sl.udpListeners = append(sl.udpListeners, wrapped)
-+		sl.services = append(sl.services, service)
-+		go func() {
-+			_ = service.Start(wrapped)
-+		}()
-+		return sl, nil
++	if tsubasaCfg != nil && realmOptions == nil {
++		return startTsubasaServer(sl, service, config, lc, tsubasaCfg)
 +	}
 +
  	for _, addr := range strings.Split(config.Listen, ",") {
  		addr := addr
  		_service := *service
-@@ -295,6 +371,10 @@ func (l *Listener) Config() string {
+@@ -306,7 +320,7 @@ func (l *Listener) Config() string {
  
  func (l *Listener) AddrList() (addrList []net.Addr) {
  	for _, lis := range l.udpListeners {
-+		if multi, ok := lis.(interface{ LocalAddrs() []net.Addr }); ok {
-+			addrList = append(addrList, multi.LocalAddrs()...)
-+			continue
-+		}
- 		addrList = append(addrList, lis.LocalAddr())
+-		addrList = append(addrList, lis.LocalAddr())
++		addrList = appendListenerAddrs(addrList, lis)
  	}
  	return
+ }
+diff --git a/listener/sing_hysteria2/server_tsubasa.go b/listener/sing_hysteria2/server_tsubasa.go
+new file mode 100644
+index 0000000..d07ca7a
+--- /dev/null
++++ b/listener/sing_hysteria2/server_tsubasa.go
+@@ -0,0 +1,98 @@
++package sing_hysteria2
++
++import (
++	"context"
++	"errors"
++	"net"
++	"strings"
++
++	"github.com/metacubex/mihomo/common/sockopt"
++	C "github.com/metacubex/mihomo/constant"
++	LC "github.com/metacubex/mihomo/listener/config"
++	"github.com/metacubex/mihomo/log"
++	"github.com/metacubex/mihomo/transport/hysteria/tsubasa"
++	"github.com/metacubex/sing-quic/hysteria2"
++)
++
++type serverTsubasaConfig struct {
++	opts tsubasa.TsubasaOptions
++}
++
++func newServerTsubasaConfig(config LC.Hysteria2Server, useTsubasa, withRealm bool) (*serverTsubasaConfig, func(net.PacketConn) (net.PacketConn, error), error) {
++	if !useTsubasa {
++		return nil, nil, nil
++	}
++	opts := tsubasa.TsubasaOptions{
++		Password:  config.ObfsPassword,
++		FEC:       config.ObfsFEC,
++		FECGen:    config.ObfsFECGen,
++		FECMin:    config.ObfsFECMin,
++		FECTarget: config.ObfsFECTarget,
++		Window:    config.ObfsWindow,
++		MTU:       config.ObfsMTU,
++		Ports:     config.ObfsPorts,
++		MaxRate:   config.ObfsMaxRate,
++		PadFrac:   config.ObfsPadFrac,
++		FakeTCP:   config.ObfsFakeTCP,
++	}
++	if err := tsubasa.ValidateTsubasaOptions(opts); err != nil {
++		return nil, nil, err
++	}
++	var wrapper func(net.PacketConn) (net.PacketConn, error)
++	if withRealm {
++		if opts.FakeTCP {
++			return nil, nil, errors.New("obfs-faketcp cannot be used with realm")
++		}
++		wrapper = func(conn net.PacketConn) (net.PacketConn, error) {
++			return tsubasa.WrapServerPacketConnTsubasa(conn, opts)
++		}
++	}
++	return &serverTsubasaConfig{opts: opts}, wrapper, nil
++}
++
++func startTsubasaServer(sl *Listener, service *hysteria2.Service[string], config LC.Hysteria2Server, lc C.InboundListenConfig, cfg *serverTsubasaConfig) (*Listener, error) {
++	addrs := strings.Split(config.Listen, ",")
++	conns := make([]net.PacketConn, 0, len(addrs)+1)
++	closeAll := func() {
++		for _, opened := range conns {
++			_ = opened.Close()
++		}
++	}
++	for _, addr := range addrs {
++		ul, err := lc.ListenPacket(context.Background(), "udp", addr)
++		if err != nil {
++			closeAll()
++			return nil, err
++		}
++		if err := sockopt.UDPReuseaddr(ul); err != nil {
++			log.Warnln("Failed to Reuse UDP Address: %s", err)
++		}
++		conns = append(conns, ul)
++	}
++	if cfg.opts.FakeTCP {
++		ftcpConn, err := tsubasa.ListenFakeTCPServerMulti(addrs, cfg.opts.Ports)
++		if err != nil {
++			closeAll()
++			return nil, err
++		}
++		conns = append(conns, ftcpConn)
++	}
++	wrapped, err := tsubasa.WrapServerMultiPacketConnTsubasa(conns, cfg.opts)
++	if err != nil {
++		closeAll()
++		return nil, err
++	}
++	sl.udpListeners = append(sl.udpListeners, wrapped)
++	sl.services = append(sl.services, service)
++	go func() {
++		_ = service.Start(wrapped)
++	}()
++	return sl, nil
++}
++
++func appendListenerAddrs(addrList []net.Addr, lis net.PacketConn) []net.Addr {
++	if multi, ok := lis.(interface{ LocalAddrs() []net.Addr }); ok {
++		return append(addrList, multi.LocalAddrs()...)
++	}
++	return append(addrList, lis.LocalAddr())
++}
 diff --git a/transport/hysteria/tsubasa/autowire.go b/transport/hysteria/tsubasa/autowire.go
 new file mode 100644
 index 0000000..d95c2b2
@@ -7437,10 +7637,10 @@ index 0000000..7a8ff43
 +}
 diff --git a/transport/hysteria/tsubasa/faketcp_linux.go b/transport/hysteria/tsubasa/faketcp_linux.go
 new file mode 100644
-index 0000000..9ae66a2
+index 0000000..023a9da
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/faketcp_linux.go
-@@ -0,0 +1,1757 @@
+@@ -0,0 +1,1759 @@
 +//go:build linux && !386 && !s390x
 +
 +package tsubasa
@@ -7929,11 +8129,13 @@ index 0000000..9ae66a2
 +			return sent, errors.New("tsubasa faketcp: not established")
 +		}
 +		n, err := tsSendmmsgRaw(s.fd, s.isV6, peer.Addr(), hdrs[:len(batch)], hlen, batch)
-+		sent += n
++		if n > 0 {
++			sent += n
++		}
 +		if err != nil {
 +			return sent, err
 +		}
-+		if n == 0 {
++		if n <= 0 {
 +			return sent, nil
 +		}
 +	}
@@ -9200,16 +9402,19 @@ index 0000000..9ae66a2
 +}
 diff --git a/transport/hysteria/tsubasa/faketcp_linux_test.go b/transport/hysteria/tsubasa/faketcp_linux_test.go
 new file mode 100644
-index 0000000..abaa99c
+index 0000000..947419e
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/faketcp_linux_test.go
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,59 @@
 +//go:build linux && !386 && !s390x
 +
 +package tsubasa
 +
 +import (
++	"errors"
 +	"net"
++	"net/netip"
++	"syscall"
 +	"testing"
 +	"unsafe"
 +
@@ -9246,6 +9451,18 @@ index 0000000..abaa99c
 +	tsLinuxReleasePort(false, testPort)
 +	if !tsLinuxTryReservePort(false, testPort) {
 +		t.Fatalf("expected port %d to be reusable after release", testPort)
++	}
++}
++
++func TestSendmmsgRawErrorReturnsZero(t *testing.T) {
++	var hdrs [2][tsFakeTCPHdrMost]byte
++	data := [][]byte{{1, 2, 3, 4}, {5, 6, 7, 8}}
++	n, err := tsSendmmsgRaw(-1, false, netip.MustParseAddr("127.0.0.1"), hdrs[:], tsFakeTCPIPv4HdrLen+tsFakeTCPHdrLen, data)
++	if !errors.Is(err, syscall.EBADF) {
++		t.Fatalf("expected EBADF for invalid fd, got n=%d err=%v", n, err)
++	}
++	if n != 0 {
++		t.Fatalf("expected n=0 on sendmmsg error, got n=%d", n)
 +	}
 +}
 diff --git a/transport/hysteria/tsubasa/faketcp_other.go b/transport/hysteria/tsubasa/faketcp_other.go
@@ -9294,10 +9511,10 @@ index 0000000..a05cdee
 +}
 diff --git a/transport/hysteria/tsubasa/faketcp_pieces_linux.go b/transport/hysteria/tsubasa/faketcp_pieces_linux.go
 new file mode 100644
-index 0000000..1d2516a
+index 0000000..4304db7
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/faketcp_pieces_linux.go
-@@ -0,0 +1,322 @@
+@@ -0,0 +1,328 @@
 +//go:build linux && !386 && !s390x
 +
 +package tsubasa
@@ -9597,15 +9814,24 @@ index 0000000..1d2516a
 +		msgs[i].hdr.Namelen = nlen
 +		msgs[i].hdr.Iov = &iovs[2*i]
 +	}
-+	sent, _, errno := unix.Syscall6(
-+		unix.SYS_SENDMMSG,
-+		uintptr(fd),
-+		uintptr(unsafe.Pointer(&msgs[0])),
-+		uintptr(n),
-+		0,
-+		0,
-+		0,
++	var (
++		sent  uintptr
++		errno syscall.Errno
 +	)
++	for {
++		sent, _, errno = unix.Syscall6(
++			unix.SYS_SENDMMSG,
++			uintptr(fd),
++			uintptr(unsafe.Pointer(&msgs[0])),
++			uintptr(n),
++			0,
++			0,
++			0,
++		)
++		if errno != syscall.EINTR {
++			break
++		}
++	}
 +	runtime.KeepAlive(data)
 +	runtime.KeepAlive(hdrs)
 +	runtime.KeepAlive(&iovs)
@@ -9613,9 +9839,6 @@ index 0000000..1d2516a
 +	runtime.KeepAlive(&sa4)
 +	runtime.KeepAlive(&sa6)
 +	if errno != 0 {
-+		if sent > 0 {
-+			return int(sent), nil
-+		}
 +		return 0, errno
 +	}
 +	return int(sent), nil
@@ -19499,10 +19722,10 @@ index 0000000..17d3f79
 +}
 diff --git a/transport/hysteria/tsubasa/tsubasa_312_test.go b/transport/hysteria/tsubasa/tsubasa_312_test.go
 new file mode 100644
-index 0000000..a549284
+index 0000000..824a285
 --- /dev/null
 +++ b/transport/hysteria/tsubasa/tsubasa_312_test.go
-@@ -0,0 +1,739 @@
+@@ -0,0 +1,777 @@
 +package tsubasa
 +
 +import (
@@ -19981,25 +20204,63 @@ index 0000000..a549284
 +	drain(udpSock.sentCh)
 +	drain(ftSock.sentCh)
 +
++	isProbeRound := func(raw []byte, allowFramed bool, wantRound uint32) bool {
++		check := func(wire []byte) bool {
++			plain, ok := cr.open(wire, nil, false)
++			return ok && len(plain) >= tsFrameHdrLen+4 && plain[0] == tsFrameProbe &&
++				binary.BigEndian.Uint32(plain[tsFrameHdrLen:tsFrameHdrLen+4]) == wantRound
++		}
++		if allowFramed && tsFakeTCPRecordLen(raw) > 0 {
++			matched := false
++			tsFakeTCPCut(raw, true, func(seg []byte) {
++				if check(seg) {
++					matched = true
++				}
++			})
++			return matched
++		}
++		return check(raw)
++	}
++
 +	sendProbeReq(udpSock, 0, 2, 1001)
-+	select {
-+	case <-udpSock.sentCh:
-+	case <-ftSock.sentCh:
-+		t.Fatal("reply to path 0 (UDP) leaked onto FakeTCP socket")
-+	case <-time.After(time.Second):
-+		t.Fatal("timed out waiting for UDP reply")
++	udpTimer := time.NewTimer(2 * time.Second)
++	defer udpTimer.Stop()
++waitUDP:
++	for {
++		select {
++		case raw := <-udpSock.sentCh:
++			if isProbeRound(raw, false, 1001) {
++				break waitUDP
++			}
++		case raw := <-ftSock.sentCh:
++			if isProbeRound(raw, true, 1001) {
++				t.Fatal("reply to path 0 (UDP) leaked onto FakeTCP socket")
++			}
++		case <-udpTimer.C:
++			t.Fatal("timed out waiting for UDP reply")
++		}
 +	}
 +
 +	sendProbeReq(ftSock, 1, 2, 1002)
-+	select {
-+	case raw := <-ftSock.sentCh:
-+		if tsFakeTCPRecordLen(raw) != len(raw) {
-+			t.Fatalf("FakeTCP reply was not TLS-record-framed despite FEC:false negotiation (len=%d prefix=%x)", len(raw), raw[:5])
++	ftTimer := time.NewTimer(2 * time.Second)
++	defer ftTimer.Stop()
++waitFT:
++	for {
++		select {
++		case raw := <-ftSock.sentCh:
++			if isProbeRound(raw, true, 1002) {
++				if tsFakeTCPRecordLen(raw) != len(raw) {
++					t.Fatalf("FakeTCP reply was not TLS-record-framed despite FEC:false negotiation (len=%d prefix=%x)", len(raw), raw[:5])
++				}
++				break waitFT
++			}
++		case raw := <-udpSock.sentCh:
++			if isProbeRound(raw, false, 1002) {
++				t.Fatal("reply to path 1 (FakeTCP) leaked onto UDP socket")
++			}
++		case <-ftTimer.C:
++			t.Fatal("timed out waiting for FakeTCP reply")
 +		}
-+	case <-udpSock.sentCh:
-+		t.Fatal("reply to path 1 (FakeTCP) leaked onto UDP socket")
-+	case <-time.After(time.Second):
-+		t.Fatal("timed out waiting for FakeTCP reply")
 +	}
 +}
 +
@@ -22896,10 +23157,10 @@ index 4ab5cc7..3e34a89 100644
  }
 diff --git a/transport/tuic/congestion_v2/bbr_312_test.go b/transport/tuic/congestion_v2/bbr_312_test.go
 new file mode 100644
-index 0000000..7700dae
+index 0000000..2033330
 --- /dev/null
 +++ b/transport/tuic/congestion_v2/bbr_312_test.go
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,198 @@
 +package congestion
 +
 +import (
@@ -23042,24 +23303,80 @@ index 0000000..7700dae
 +	b2.againOnLine(bbrPhaseFate{delivered: 40 * 1200, lost: 0})
 +	require.Equal(t, 20_000_000*BytesPerSecond, b2.knee)
 +}
-diff --git a/transport/tuic/congestion_v2/bbr_sender.go b/transport/tuic/congestion_v2/bbr_sender.go
-index effa2fd..42dcc34 100644
---- a/transport/tuic/congestion_v2/bbr_sender.go
-+++ b/transport/tuic/congestion_v2/bbr_sender.go
-@@ -4,6 +4,8 @@ package congestion
- 
- import (
- 	"fmt"
++
++func TestStartupSurvivesACKStream(t *testing.T) {
++	const pktSize = congestion.ByteCount(1200)
++	type inflight struct {
++		num  congestion.PacketNumber
++		size congestion.ByteCount
++		due  monotime.Time
++	}
++	for _, tc := range []struct {
++		name  string
++		every time.Duration
++		size  congestion.ByteCount
++	}{
++		{"0.5 Mbps", time.Millisecond, 60},
++		{"5 Mbps", 250 * time.Microsecond, 150},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			b := NewBbrSender(pktSize, 32, ProfileStandard)
++			b.SetRTTStatsProvider(&fakeBbrRTTStats{min: 100 * time.Millisecond})
++			now := monotime.Now()
++			start := now
++			var next congestion.PacketNumber
++			var bytesInFlight congestion.ByteCount
++			var list []inflight
++			for now.Sub(start) < 4*time.Second {
++				for i := 0; i < 19; i++ {
++					b.OnPacketSent(now, bytesInFlight, next, 40, false)
++					next++
++				}
++				rtt := 100 * time.Millisecond
++				if now.Sub(start) > 300*time.Millisecond {
++					rtt = 120 * time.Millisecond
++				}
++				bytesInFlight += tc.size
++				b.OnPacketSent(now, bytesInFlight, next, tc.size, true)
++				list = append(list, inflight{num: next, size: tc.size, due: now.Add(rtt)})
++				next++
++				end := now.Add(tc.every)
++				for len(list) > 0 && !list[0].due.After(end) {
++					p := list[0]
++					list = list[1:]
++					now = p.due
++					b.OnCongestionEventEx(bytesInFlight, now, []congestion.AckedPacketInfo{{
++						PacketNumber: p.num,
++						BytesAcked:   p.size,
++						ReceivedTime: now,
++					}}, nil)
++					bytesInFlight -= p.size
++				}
++				now = end
++			}
++			require.Equal(t, bbrMode(bbrModeStartup), b.mode)
++			require.False(t, b.isAtFullBandwidth)
++		})
++	}
++}
+diff --git a/transport/tuic/congestion_v2/bbr_adaptive.go b/transport/tuic/congestion_v2/bbr_adaptive.go
+new file mode 100644
+index 0000000..9b75657
+--- /dev/null
++++ b/transport/tuic/congestion_v2/bbr_adaptive.go
+@@ -0,0 +1,1359 @@
++package congestion
++
++import (
 +	"math"
 +	"net"
- 	"time"
- 
- 	"github.com/metacubex/quic-go"
-@@ -60,8 +62,125 @@ const (
- 	// Flag.
- 	defaultStartupFullLossCount  = 8
- 	quicBbr2DefaultLossThreshold = 0.02
++	"time"
 +
++	"github.com/metacubex/quic-go/congestion"
++	"github.com/metacubex/quic-go/monotime"
++)
++
++const (
 +	// Random-loss compensation & startup queue detection.
 +	bbrMinRandomLoss      = 0.005
 +	bbrMaxRandomLoss      = 0.50
@@ -23098,8 +23415,9 @@ index effa2fd..42dcc34 100644
 +	crRetreatShare     = 0.5
 +	crCeilingShare     = 0.9
 +	crSeedWeightBytes  = 65536.0
- )
- 
++)
++
++
 +type bbrWindowedMin struct {
 +	window   time.Duration
 +	cur      time.Duration
@@ -23178,14 +23496,7 @@ index effa2fd..42dcc34 100644
 +	valid   bool
 +}
 +
- type bbrMode int
- 
- const (
-@@ -294,6 +413,103 @@ type bbrSender struct {
- 	maxDatagramSize congestion.ByteCount
- 	// Recorded on packet sent. equivalent |unacked_packets_->bytes_in_flight()|
- 	bytesInFlight congestion.ByteCount
-+
++type bbrAdaptive struct {
 +	// Queue detection during STARTUP & adaptive RTT / ProbeRTT tracking.
 +	roundMinRtt           time.Duration
 +	startupInflatedRounds int
@@ -23282,24 +23593,19 @@ index effa2fd..42dcc34 100644
 +	crCeiling          Bandwidth
 +	crOutcome          string
 +	crSeeded           bool
- }
- 
- var _ congestion.CongestionControl = &bbrSender{}
-@@ -323,6 +539,9 @@ func newBbrSender(
- 		lastSentPacket:               invalidPacketNumber,
- 		currentRoundTripEnd:          invalidPacketNumber,
- 		maxBandwidth:                 NewWindowedFilter(roundTripCount(bandwidthWindowSize), MaxFilter[Bandwidth]),
-+		leastRtt:                     bbrWindowedMin{window: minRttExpiry},
-+		probeOver:                    bbrProbeOver,
-+		probeRttShare:                0.5,
- 		congestionWindow:             initialCongestionWindow,
- 		initialCongestionWindow:      initialCongestionWindow,
- 		maxCongestionWindow:          initialMaxCongestionWindow,
-@@ -424,8 +643,28 @@ func (b *bbrSender) OnPacketSent(
- 
- 	if bytesInFlight == 0 {
- 		b.exitingQuiescence = true
-+	} else if !b.lastSendTime.IsZero() && !b.lastSendAppLimited && sentTime.After(b.lastSendTime) {
++
++	// ACK-only trickle tracking so peer downloads do not end STARTUP.
++	acksSent, packetsSent, bytesSent [2]congestion.ByteCount
++}
++
++func (b *bbrSender) initAdaptive() {
++	b.leastRtt = bbrWindowedMin{window: minRttExpiry}
++	b.probeOver = bbrProbeOver
++	b.probeRttShare = 0.5
++}
++
++func (b *bbrSender) onPacketSentAdaptive(sentTime monotime.Time, bytesInFlight, bytes congestion.ByteCount, packetNumber congestion.PacketNumber, isRetransmittable bool) {
++	if bytesInFlight != 0 && !b.lastSendTime.IsZero() && !b.lastSendAppLimited && sentTime.After(b.lastSendTime) {
 +		gap := sentTime.Sub(b.lastSendTime)
 +		if gap < 50*time.Millisecond {
 +			if b.gapMean == 0 {
@@ -23313,190 +23619,307 @@ index effa2fd..42dcc34 100644
 +				b.gapDev += (diff - b.gapDev) / 4
 +			}
 +		}
- 	}
++	}
 +	b.lastSendTime = sentTime
 +	b.lastSendAppLimited = b.sampler.IsAppLimited()
- 
++
++	if isRetransmittable {
++		b.packetsSent[0]++
++		b.bytesSent[0] += bytes
++	} else {
++		b.acksSent[0]++
++	}
++
 +	b.recordPacketPhase(packetNumber)
 +	if b.crState == crStateUnvalidated {
 +		b.crSent += float64(bytes)
 +	}
- 	b.sampler.OnPacketSent(sentTime, packetNumber, bytes, bytesInFlight, isRetransmittable)
- }
- 
-@@ -451,7 +690,12 @@ func (b *bbrSender) OnPacketLost(number congestion.PacketNumber, lostBytes, prio
- 
- // OnRetransmissionTimeout implements the SendAlgorithm interface.
- func (b *bbrSender) OnRetransmissionTimeout(packetsRetransmitted bool) {
--	// Do nothing.
++}
++
++func (b *bbrSender) onRetransmissionTimeoutAdaptive(packetsRetransmitted bool) {
 +	if packetsRetransmitted {
 +		b.numLossEventsInRound = 0
 +		b.bytesLostInRound = 0
 +		b.roundMinRtt = 0
 +		b.startupInflatedRounds = 0
 +	}
- }
- 
- // SetMaxDatagramSize implements the SendAlgorithm interface.
-@@ -515,14 +759,22 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
- 
- 	b.maybeAppLimited(priorInFlight)
- 
--	// Update bytesInFlight
-+	// Update bytesInFlight and phase-separated loss accounting.
- 	b.bytesInFlight = priorInFlight
- 	for _, p := range ackedPackets {
- 		b.bytesInFlight -= p.BytesAcked
++}
++
++// onlyAcking reports whether the peer is the one sending: over the last two
++// rounds this side sent mostly ACKs, plus the PINGs and window updates that go
++// with them.
++func (b *bbrSender) onlyAcking() bool {
++	packets := b.packetsSent[0] + b.packetsSent[1]
++	return b.acksSent[0]+b.acksSent[1] > packets &&
++		b.bytesSent[0]+b.bytesSent[1] < packets*b.maxDatagramSize/2
++}
++
++func (b *bbrSender) maybeAppLimitedAdaptive(bytesInFlight congestion.ByteCount) bool {
++	return !b.isAtFullBandwidth && bytesInFlight < b.congestionWindow && b.onlyAcking()
++}
++
++func (b *bbrSender) onAckedPacketsAdaptive(ackedPackets []congestion.AckedPacketInfo) {
++	for _, p := range ackedPackets {
++		b.bytesInFlight -= p.BytesAcked
 +		b.recordFate(p.PacketNumber, p.BytesAcked, false)
 +		b.roundFate.delivered += float64(p.BytesAcked)
 +		b.seenFate.delivered += float64(p.BytesAcked)
- 	}
- 	for _, p := range lostPackets {
- 		b.bytesInFlight -= p.BytesLost
++	}
++}
++
++func (b *bbrSender) onLostPacketsAdaptive(lostPackets []congestion.LostPacketInfo) {
++	for _, p := range lostPackets {
++		b.bytesInFlight -= p.BytesLost
 +		b.recordFate(p.PacketNumber, p.BytesLost, true)
 +		b.roundFate.lost += float64(p.BytesLost)
 +		b.seenFate.lost += float64(p.BytesLost)
- 	}
++	}
 +	b.foldFate()
 +	b.foldSeen()
- 
- 	if len(ackedPackets) != 0 {
- 		lastAckedPacket := ackedPackets[len(ackedPackets)-1].PacketNumber
-@@ -542,12 +794,52 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
- 	// change.
- 	if totalBytesAckedBefore != b.sampler.TotalBytesAcked() {
- 		if !sample.sampleIsAppLimited || sample.sampleMaxBandwidth > b.maxBandwidth.GetBest() {
--			b.maxBandwidth.Update(sample.sampleMaxBandwidth, b.roundTripCount)
-+			sampleBW := sample.sampleMaxBandwidth
-+			if b.knee > 0 && sampleBW > b.knee {
-+				sampleBW = b.knee
-+			}
-+			b.maxBandwidth.Update(sampleBW, b.bwRound)
-+			if !sample.sampleIsAppLimited {
-+				b.bwRoundFed = true
-+			}
- 		}
- 	}
- 
-+	var sampleSentAt monotime.Time
- 	if sample.sampleRtt != infRTT {
--		minRttExpired = b.maybeUpdateMinRtt(eventTime, sample.sampleRtt)
-+		sampleSentAt = eventTime.Add(-sample.sampleRtt)
-+		minRttExpired = b.maybeUpdateMinRttAt(eventTime, sample.sampleRtt, sampleSentAt)
-+		if b.tripNowRtt == 0 || sample.sampleRtt < b.tripNowRtt {
-+			b.tripNowRtt = sample.sampleRtt
-+		}
-+		if b.roundMinRtt == 0 || sample.sampleRtt < b.roundMinRtt {
-+			b.roundMinRtt = sample.sampleRtt
-+		}
-+		var qSample time.Duration
-+		if b.minRtt > 0 && sample.sampleRtt > b.minRtt {
-+			qSample = sample.sampleRtt - b.minRtt
-+		}
-+		if !b.qSeen || qSample < b.qRound {
-+			b.qRound = qSample
-+			b.qSeen = true
-+		}
-+		if b.mode == bbrModeProbeBw && b.cycleCurrentOffset < 2 && qSample > b.qProbe {
-+			b.qProbe = qSample
-+		}
-+		if b.roundSentFor > 0 && !sampleSentAt.IsZero() {
-+			if b.pacingGain != 1.0 {
-+				b.cruiseMixed = true
-+			} else if !sampleSentAt.Before(b.roundSentFrom) {
-+				idx := int(3 * sampleSentAt.Sub(b.roundSentFrom) / b.roundSentFor)
-+				if idx >= 0 && idx < 3 && (!b.cruiseSeen[idx] || qSample < b.cruiseThirds[idx]) {
-+					b.cruiseThirds[idx] = qSample
-+					b.cruiseSeen[idx] = true
-+				}
-+			}
-+		}
-+		if (b.crState == crStateUnvalidated || b.crState == crStateValidating) && sample.sampleRtt > b.crMaxRTT {
-+			b.crMaxRTT = sample.sampleRtt
-+		}
- 	}
- 	bytesLost = b.sampler.TotalBytesLost() - totalBytesLostBefore
- 
-@@ -561,18 +853,62 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
- 
- 	// Handle logic specific to PROBE_BW mode.
- 	if b.mode == bbrModeProbeBw {
--		b.updateGainCyclePhase(eventTime, priorInFlight, len(lostPackets) != 0)
-+		b.updateGainCyclePhase(eventTime, priorInFlight, len(lostPackets) != 0, sampleSentAt)
- 	}
- 
- 	// Handle logic specific to STARTUP and DRAIN modes.
--	if isRoundStart && !b.isAtFullBandwidth {
--		b.checkIfFullBandwidthReached(&lastPacketSendState)
-+	if isRoundStart {
-+		if b.bwRoundFed {
-+			b.bwRound++
-+			b.bwRoundFed = false
-+			if b.qSeen && b.qRound > b.keepQueue() {
-+				b.bwRound += 2
-+			}
-+		}
-+		if b.tripNowRtt > 0 {
-+			b.tripRtt = b.tripNowRtt
-+			b.tripNowRtt = 0
-+		}
-+		roundDur := time.Duration(0)
-+		if !b.roundStartAt.IsZero() {
-+			roundDur = eventTime.Sub(b.roundStartAt)
-+		}
-+		prevQ := b.qLast
-+		qGrew := time.Duration(0)
-+		hadQ := b.qSeen
-+		if b.qSeen {
-+			b.giveWay(eventTime)
-+			qGrew = b.qRound - prevQ
-+			b.qLast = b.qRound
-+			b.qSeen = false
-+		}
-+		b.foldRoundFate(eventTime)
-+		if !b.isAtFullBandwidth {
-+			b.checkIfFullBandwidthReached(&lastPacketSendState)
-+			b.checkStartupQueue()
-+			if hadQ {
-+				b.checkOverfull(b.lastSampleIsAppLimited, qGrew, roundDur)
-+			}
-+			b.checkStartupOverrun()
-+		}
-+		b.roundMinRtt = 0
-+		b.mood.round(float64(b.maxDatagramSize))
-+		b.weighLoss()
-+		if roundDur > 0 {
-+			b.roundSentFrom = eventTime.Add(-roundDur)
-+			b.roundSentFor = roundDur
-+		}
-+		b.cruiseSeen = [3]bool{}
-+		b.cruiseMixed = false
- 	}
- 
-+	b.stepCarefulResume(eventTime, priorInFlight)
++}
 +
- 	b.maybeExitStartupOrDrain(eventTime)
- 
- 	// Handle logic specific to PROBE_RTT.
--	b.maybeEnterOrExitProbeRtt(eventTime, isRoundStart, minRttExpired)
++func (b *bbrSender) clampBandwidthSampleAdaptive(sample *congestionEventSample) {
++	sampleBW := sample.sampleMaxBandwidth
++	if b.knee > 0 && sampleBW > b.knee {
++		sampleBW = b.knee
++	}
++	b.maxBandwidth.Update(sampleBW, b.bwRound)
++	if !sample.sampleIsAppLimited {
++		b.bwRoundFed = true
++	}
++}
++
++func (b *bbrSender) onSampleRTTAdaptive(eventTime monotime.Time, sampleRtt time.Duration) (monotime.Time, bool) {
++	sampleSentAt := eventTime.Add(-sampleRtt)
++	minRttExpired := b.maybeUpdateMinRttAdaptive(eventTime, sampleRtt, sampleSentAt)
++	if b.tripNowRtt == 0 || sampleRtt < b.tripNowRtt {
++		b.tripNowRtt = sampleRtt
++	}
++	if b.roundMinRtt == 0 || sampleRtt < b.roundMinRtt {
++		b.roundMinRtt = sampleRtt
++	}
++	var qSample time.Duration
++	if b.minRtt > 0 && sampleRtt > b.minRtt {
++		qSample = sampleRtt - b.minRtt
++	}
++	if !b.qSeen || qSample < b.qRound {
++		b.qRound = qSample
++		b.qSeen = true
++	}
++	if b.mode == bbrModeProbeBw && b.cycleCurrentOffset < 2 && qSample > b.qProbe {
++		b.qProbe = qSample
++	}
++	if b.roundSentFor > 0 && !sampleSentAt.IsZero() {
++		if b.pacingGain != 1.0 {
++			b.cruiseMixed = true
++		} else if !sampleSentAt.Before(b.roundSentFrom) {
++			idx := int(3 * sampleSentAt.Sub(b.roundSentFrom) / b.roundSentFor)
++			if idx >= 0 && idx < 3 && (!b.cruiseSeen[idx] || qSample < b.cruiseThirds[idx]) {
++				b.cruiseThirds[idx] = qSample
++				b.cruiseSeen[idx] = true
++			}
++		}
++	}
++	if (b.crState == crStateUnvalidated || b.crState == crStateValidating) && sampleRtt > b.crMaxRTT {
++		b.crMaxRTT = sampleRtt
++	}
++	return sampleSentAt, minRttExpired
++}
++
++func (b *bbrSender) onRoundStartAdaptive(eventTime monotime.Time, lastPacketSendState *sendTimeState) {
++	if b.bwRoundFed {
++		b.bwRound++
++		b.bwRoundFed = false
++		if b.qSeen && b.qRound > b.keepQueue() {
++			b.bwRound += 2
++		}
++	}
++	if b.tripNowRtt > 0 {
++		b.tripRtt = b.tripNowRtt
++		b.tripNowRtt = 0
++	}
++	roundDur := time.Duration(0)
++	if !b.roundStartAt.IsZero() {
++		roundDur = eventTime.Sub(b.roundStartAt)
++	}
++	prevQ := b.qLast
++	qGrew := time.Duration(0)
++	hadQ := b.qSeen
++	if b.qSeen {
++		b.giveWay(eventTime)
++		qGrew = b.qRound - prevQ
++		b.qLast = b.qRound
++		b.qSeen = false
++	}
++	b.foldRoundFate(eventTime)
++	if !b.isAtFullBandwidth {
++		b.checkIfFullBandwidthReached(lastPacketSendState)
++		b.checkStartupQueue()
++		if hadQ {
++			b.checkOverfull(b.lastSampleIsAppLimited, qGrew, roundDur)
++		}
++		b.checkStartupOverrun()
++	}
++	b.roundMinRtt = 0
++	b.mood.round(float64(b.maxDatagramSize))
++	b.weighLoss()
++	if roundDur > 0 {
++		b.roundSentFrom = eventTime.Add(-roundDur)
++		b.roundSentFor = roundDur
++	}
++	b.cruiseSeen = [3]bool{}
++	b.cruiseMixed = false
++	b.acksSent = [2]congestion.ByteCount{0, b.acksSent[0]}
++	b.packetsSent = [2]congestion.ByteCount{0, b.packetsSent[0]}
++	b.bytesSent = [2]congestion.ByteCount{0, b.bytesSent[0]}
++}
++
++func (b *bbrSender) onStartupResetAdaptive() {
++	b.roundMinRtt = 0
++	b.startupInflatedRounds = 0
++	b.startupTopOpen = false
++	b.startupDrained = false
++}
++
++func (b *bbrSender) probeRttCongestionWindowAdaptive() congestion.ByteCount {
++	least, ok := b.leastRtt.min()
++	if !ok || least <= 0 {
++		least = b.getMinRtt()
++	}
++	share := b.probeRttShare
++	if share <= 0 {
++		share = 0.5
++	}
++	bdp := bdpFromRttAndBandwidth(least, b.bandwidthEstimate())
++	scaled := congestion.ByteCount(float64(bdp) * share * b.lossFactor())
++	return Max(b.minCongestionWindow, scaled)
++}
++
++func (b *bbrSender) maybeUpdateMinRttAdaptive(now monotime.Time, sampleMinRtt time.Duration, sampleSentAt monotime.Time) bool {
++	minRttExpired := b.minRtt != 0 && now.After(b.minRttTimestamp.Add(minRttExpiry))
++	b.leastRtt.add(sampleMinRtt, now)
++	if b.lastSampleRtt > 0 && b.minRtt > 0 && b.held(sampleMinRtt) {
++		leapt := sampleMinRtt - b.lastSampleRtt
++		if leapt > (sampleMinRtt-b.minRtt)/2 && !b.lastSampleSent.IsZero() && sampleSentAt.After(b.lastSampleSent) && leapt > 2*sampleSentAt.Sub(b.lastSampleSent) {
++			b.minRtt = sampleMinRtt
++			b.minRttTimestamp = now
++			minRttExpired = false
++		}
++	}
++	b.lastSampleRtt = sampleMinRtt
++	if !sampleSentAt.IsZero() {
++		b.lastSampleSent = sampleSentAt
++	}
++	if b.minRtt == 0 || sampleMinRtt <= b.minRtt || (minRttExpired && b.lastSampleIsAppLimited && b.mode != bbrModeProbeRtt) {
++		if b.minRtt == 0 || sampleMinRtt > b.minRtt || b.ownRtt == 0 || b.ownRtt > sampleMinRtt {
++			b.ownRtt = sampleMinRtt
++		}
++		b.minRtt = sampleMinRtt
++		b.minRttTimestamp = now
++		minRttExpired = false
++	} else if sampleMinRtt <= b.minRtt+b.keepQueue() && b.mode != bbrModeProbeRtt {
++		b.minRttTimestamp = now
++	}
++	if b.mode == bbrModeProbeRtt && b.probeRttFromRound > 0 && (b.probeRttMin == 0 || sampleMinRtt < b.probeRttMin) {
++		b.probeRttMin = sampleMinRtt
++	}
++	return minRttExpired
++}
++
++func (b *bbrSender) maybeExitStartupOrDrainAdaptive(now monotime.Time) {
++	if b.mode == bbrModeStartup && b.isAtFullBandwidth {
++		b.mode = bbrModeDrain
++		b.pacingGain = b.drainGain
++		b.congestionWindowGain = b.highCwndGain
++		b.startupDrained = false
++		b.startupTopOpen = b.fateRuns == 0 && b.topRoundFate.lost > 0 && b.startupInflatedRounds == 0 && b.qLast <= time.Duration(float64(b.minRtt)*(bbrStartupQueueRTT-1)) && b.crCeiling == 0 && b.crState != crStateUnvalidated && b.crState != crStateValidating
++		b.queues = b.qLast > b.keepQueue()
++	}
++	if b.mode == bbrModeDrain && b.bytesInFlight <= b.getTargetCongestionWindow(b.lossFactor()) {
++		b.startupDrained = true
++		if b.startupTopOpen {
++			b.pacingGain = pacingGain[1]
++		} else {
++			b.enterProbeBandwidthMode(now)
++			if !b.lastSampleIsAppLimited && b.tripRtt > 0 && b.held(b.tripRtt) {
++				b.askProbeRTT(1.0)
++			}
++		}
++	}
++}
++
++func (b *bbrSender) maybeEnterOrExitProbeRttAdaptive(now monotime.Time, isRoundStart, minRttExpired bool) {
 +	heldNow := !b.lastSampleIsAppLimited && b.tripRtt > 0 && b.held(b.tripRtt)
-+	b.maybeEnterOrExitProbeRtt(eventTime, isRoundStart, minRttExpired || heldNow)
- 
- 	// Calculate number of packets acked and lost.
- 	bytesAcked := b.sampler.TotalBytesAcked() - totalBytesAckedBefore
-@@ -582,6 +918,7 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
- 	b.calculatePacingRate(bytesLost)
- 	b.calculateCongestionWindow(bytesAcked, excessAcked)
- 	b.calculateRecoveryWindow(bytesAcked, bytesLost)
-+	b.maybeSavePathMemory(eventTime)
- 
- 	// Cleanup internal state.
- 	// This is where we clean up obsolete (acked or lost) packets from the bandwidth sampler.
-@@ -666,17 +1003,91 @@ func (b *bbrSender) getTargetCongestionWindow(gain float64) congestion.ByteCount
- 	return Max(congestionWindow, b.minCongestionWindow)
- }
- 
--// The target congestion window during PROBE_RTT.
++	if (minRttExpired || heldNow) && !b.exitingQuiescence && b.mode != bbrModeProbeRtt {
++		b.askProbeRTT(0.5)
++	}
++	if b.mode == bbrModeProbeRtt {
++		b.sampler.OnAppLimited()
++		if b.probeRttFromRound == 0 {
++			if b.bytesInFlight <= b.probeRttCongestionWindow()+congestion.MaxPacketBufferSize {
++				b.probeRttFromRound = b.roundTripCount + 1
++				b.probeRttRoundPassed = false
++				b.exitProbeRttAt = now
++			}
++		} else if isRoundStart && b.roundTripCount >= b.probeRttFromRound {
++			if b.probeRttMin > 0 {
++				b.minRtt = b.probeRttMin
++			}
++			b.tripRtt = b.minRtt
++			b.ownRtt = b.minRtt
++			b.minRttTimestamp = now
++			b.probeRttFromRound = 0
++			if !b.isAtFullBandwidth {
++				b.enterStartupMode()
++			} else {
++				b.enterProbeBandwidthMode(now)
++			}
++		}
++	}
++	b.exitingQuiescence = false
++}
++
++func (b *bbrSender) targetPacingRateAdaptive() (Bandwidth, bool) {
++	bw := float64(b.bandwidthEstimate()) * (1.0 - bbrPacingMargin)
++	var targetRate Bandwidth
++	if b.mode == bbrModeProbeBw && b.pacingGain < 1.0 {
++		targetRate = Bandwidth(b.pacingGain * bw)
++	} else {
++		targetRate = Bandwidth(b.pacingGain * bw * b.lossFactor())
++	}
++	return targetRate, b.isAtFullBandwidth || b.crState == crStateUnvalidated
++}
++
++func (b *bbrSender) targetCongestionWindowAdaptive() congestion.ByteCount {
++	targetWindow := b.getTargetCongestionWindow(b.congestionWindowGain * b.lossFactor())
++	if b.mode == bbrModeProbeBw && b.ownRtt > 0 && b.ownRtt < b.minRtt {
++		targetWindow = congestion.ByteCount(float64(bdpFromRttAndBandwidth(b.minRtt+b.ownRtt, b.bandwidthEstimate())) * b.lossFactor())
++		if targetWindow < b.minCongestionWindow {
++			targetWindow = b.minCongestionWindow
++		}
++	} else if b.mode == bbrModeStartup && b.minRtt > 0 && b.tripRtt > b.minRtt {
++		targetWindow += bdpFromRttAndBandwidth(b.tripRtt-b.minRtt, b.bandwidthEstimate())
++	}
++	return targetWindow
++}
++
++func (b *bbrSender) shouldExitStartupDueToLossAdaptive(lastPacketSendState *sendTimeState) bool {
++	inflightAtSend := lastPacketSendState.bytesInFlight
++	if inflightAtSend <= 0 || b.bytesLostInRound <= 0 || b.maxDatagramSize <= 0 {
++		return false
++	}
++	lostPkts := float64(b.bytesLostInRound) / float64(b.maxDatagramSize)
++	totalPkts := float64(inflightAtSend) / float64(b.maxDatagramSize)
++	if totalPkts < 1.0 {
++		totalPkts = 1.0
++	}
++	excess := lostPkts - 0.5 - quicBbr2DefaultLossThreshold*totalPkts
++	if excess <= 0 {
++		return false
++	}
++	return excess*excess > 2.75*quicBbr2DefaultLossThreshold*(1.0-quicBbr2DefaultLossThreshold)*totalPkts
++}
++
 +func (b *bbrSender) keepQueue() time.Duration {
 +	k := b.gapMean + 2*b.gapDev
 +	if k < 2*time.Millisecond {
@@ -23533,93 +23956,7 @@ index effa2fd..42dcc34 100644
 +	b.exitProbeRttAt = 0
 +}
 +
-+// The target congestion window during PROBE_RTT: share of BDP computed from
-+// the recent 10s least RTT and loss factor, floored at minCongestionWindow.
- func (b *bbrSender) probeRttCongestionWindow() congestion.ByteCount {
--	return b.minCongestionWindow
-+	least, ok := b.leastRtt.min()
-+	if !ok || least <= 0 {
-+		least = b.getMinRtt()
-+	}
-+	share := b.probeRttShare
-+	if share <= 0 {
-+		share = 0.5
-+	}
-+	bdp := bdpFromRttAndBandwidth(least, b.bandwidthEstimate())
-+	scaled := congestion.ByteCount(float64(bdp) * share * b.lossFactor())
-+	return Max(b.minCongestionWindow, scaled)
- }
- 
- func (b *bbrSender) maybeUpdateMinRtt(now monotime.Time, sampleMinRtt time.Duration) bool {
-+	return b.maybeUpdateMinRttAt(now, sampleMinRtt, 0)
-+}
 +
-+func (b *bbrSender) maybeUpdateMinRttAt(now monotime.Time, sampleMinRtt time.Duration, sampleSentAt monotime.Time) bool {
- 	// Do not expire min_rtt if none was ever available.
- 	minRttExpired := b.minRtt != 0 && now.After(b.minRttTimestamp.Add(minRttExpiry))
--	if minRttExpired || sampleMinRtt < b.minRtt || b.minRtt == 0 {
-+	b.leastRtt.add(sampleMinRtt, now)
-+	// Sudden jump in RTT larger than a growing queue can explain: the path itself got longer.
-+	if b.lastSampleRtt > 0 && b.minRtt > 0 && b.held(sampleMinRtt) {
-+		leapt := sampleMinRtt - b.lastSampleRtt
-+		if leapt > (sampleMinRtt-b.minRtt)/2 && !b.lastSampleSent.IsZero() && sampleSentAt.After(b.lastSampleSent) && leapt > 2*sampleSentAt.Sub(b.lastSampleSent) {
-+			b.minRtt = sampleMinRtt
-+			b.minRttTimestamp = now
-+			minRttExpired = false
-+		}
-+	}
-+	b.lastSampleRtt = sampleMinRtt
-+	if !sampleSentAt.IsZero() {
-+		b.lastSampleSent = sampleSentAt
-+	}
-+	if b.minRtt == 0 || sampleMinRtt <= b.minRtt || (minRttExpired && b.lastSampleIsAppLimited && b.mode != bbrModeProbeRtt) {
-+		if b.minRtt == 0 || sampleMinRtt > b.minRtt || b.ownRtt == 0 || b.ownRtt > sampleMinRtt {
-+			b.ownRtt = sampleMinRtt
-+		}
- 		b.minRtt = sampleMinRtt
- 		b.minRttTimestamp = now
-+		minRttExpired = false
-+	} else if sampleMinRtt <= b.minRtt+b.keepQueue() && b.mode != bbrModeProbeRtt {
-+		b.minRttTimestamp = now
-+	}
-+	if b.mode == bbrModeProbeRtt && b.probeRttFromRound > 0 && (b.probeRttMin == 0 || sampleMinRtt < b.probeRttMin) {
-+		b.probeRttMin = sampleMinRtt
- 	}
- 
- 	return minRttExpired
-@@ -688,6 +1099,10 @@ func (b *bbrSender) enterStartupMode() {
- 	// b.maybeTraceStateChange(logging.CongestionStateStartup)
- 	b.pacingGain = b.highGain
- 	b.congestionWindowGain = b.highCwndGain
-+	b.roundMinRtt = 0
-+	b.startupInflatedRounds = 0
-+	b.startupTopOpen = false
-+	b.startupDrained = false
- }
- 
- // Enters the PROBE_BW mode.
-@@ -696,13 +1111,10 @@ func (b *bbrSender) enterProbeBandwidthMode(now monotime.Time) {
- 	// b.maybeTraceStateChange(logging.CongestionStateProbeBw)
- 	b.congestionWindowGain = b.congestionWindowGainConstant
- 
--	// Pick a random offset for the gain cycle out of {0, 2..7} range. 1 is
--	// excluded because in that case increased gain and decreased gain would not
--	// follow each other.
--	b.cycleCurrentOffset = int(randv2.Int32N(congestion.PacketsPerConnectionID)) % (gainCycleLength - 1)
--	if b.cycleCurrentOffset >= 1 {
--		b.cycleCurrentOffset += 1
--	}
-+	// Pick a random offset for the gain cycle out of {2..7} range so the first
-+	// cycle after entering ProbeBW begins with cruise rather than probe.
-+	b.cycleCurrentOffset = 2 + int(randv2.Int32N(congestion.PacketsPerConnectionID))%(gainCycleLength-2)
-+	b.beginGainCycle(false)
- 
- 	b.lastCycleStart = now
- 	b.pacingGain = pacingGain[b.cycleCurrentOffset]
-@@ -719,45 +1131,781 @@ func (b *bbrSender) updateRoundTripCounter(lastAckedPacket congestion.PacketNumb
- 	return false
- }
- 
 +func (b *bbrSender) beginProbe(now monotime.Time) {
 +	b.cycleCurrentOffset = 0
 +	b.lastCycleStart = now
@@ -23671,9 +24008,8 @@ index effa2fd..42dcc34 100644
 +	}
 +}
 +
- // Updates the current gain used in PROBE_BW mode.
--func (b *bbrSender) updateGainCyclePhase(now monotime.Time, priorInFlight congestion.ByteCount, hasLosses bool) {
-+func (b *bbrSender) updateGainCyclePhase(now monotime.Time, priorInFlight congestion.ByteCount, hasLosses bool, sampleSentAt monotime.Time) {
++// Updates the current gain used in PROBE_BW mode.
++func (b *bbrSender) updateGainCyclePhaseAdaptive(now monotime.Time, priorInFlight congestion.ByteCount, hasLosses bool, sampleSentAt monotime.Time) {
 +	if !b.probedAt.IsZero() && sampleSentAt.After(b.probedAt) {
 +		b.probedAt = 0
 +		if b.probeRose() {
@@ -23689,31 +24025,16 @@ index effa2fd..42dcc34 100644
 +		b.probeOver = bbrProbeOver
 +	}
 +
- 	// In most cases, the cycle is advanced after an RTT passes.
- 	shouldAdvanceGainCycling := now.After(b.lastCycleStart.Add(b.getMinRtt()))
--	// If the pacing gain is above 1.0, the connection is trying to probe the
--	// bandwidth by increasing the number of bytes in flight to at least
--	// pacing_gain * BDP.  Make sure that it actually reaches the target, as long
--	// as there are no losses suggesting that the buffers are not able to hold
--	// that much.
- 	if b.pacingGain > 1.0 && !hasLosses && priorInFlight < b.getTargetCongestionWindow(b.pacingGain) {
- 		shouldAdvanceGainCycling = false
- 	}
--
--	// If pacing gain is below 1.0, the connection is trying to drain the extra
--	// queue which could have been incurred by probing prior to it.  If the number
--	// of bytes in flight falls down to the estimated BDP value earlier, conclude
--	// that the queue has been successfully drained and exit this cycle early.
--	if b.pacingGain < 1.0 && b.bytesInFlight <= b.getTargetCongestionWindow(1) {
++	// In most cases, the cycle is advanced after an RTT passes.
++	shouldAdvanceGainCycling := now.After(b.lastCycleStart.Add(b.getMinRtt()))
++	if b.pacingGain > 1.0 && !hasLosses && priorInFlight < b.getTargetCongestionWindow(b.pacingGain) {
++		shouldAdvanceGainCycling = false
++	}
 +	if b.pacingGain < 1.0 && b.bytesInFlight <= b.getTargetCongestionWindow(b.lossFactor()) {
- 		shouldAdvanceGainCycling = true
- 	}
- 
- 	if shouldAdvanceGainCycling {
--		b.cycleCurrentOffset = (b.cycleCurrentOffset + 1) % gainCycleLength
--		b.lastCycleStart = now
--		// Stay in low gain mode until the target BDP is hit.
--		// Low gain mode will be exited immediately when the target BDP is achieved.
++		shouldAdvanceGainCycling = true
++	}
++
++	if shouldAdvanceGainCycling {
 +		if b.pacingGain > 1.0 {
 +			b.probedAt = now
 +		}
@@ -23721,9 +24042,7 @@ index effa2fd..42dcc34 100644
 +			b.cyc[b.cycles%4].cruise += now.Sub(b.lastCycleStart)
 +		}
 +		nextOffset := (b.cycleCurrentOffset + 1) % gainCycleLength
- 		if b.drainToTarget && b.pacingGain < 1 &&
--			pacingGain[b.cycleCurrentOffset] == 1 &&
--			b.bytesInFlight > b.getTargetCongestionWindow(1) {
++		if b.drainToTarget && b.pacingGain < 1 &&
 +			pacingGain[nextOffset] == 1 &&
 +			b.bytesInFlight > b.getTargetCongestionWindow(b.lossFactor()) {
 +			return
@@ -23733,7 +24052,7 @@ index effa2fd..42dcc34 100644
 +		switch b.cycleCurrentOffset {
 +		case 0:
 +			b.beginProbe(now)
- 			return
++			return
 +		case 1:
 +			if b.skipProbe {
 +				b.pacingGain = 1.0
@@ -23754,11 +24073,11 @@ index effa2fd..42dcc34 100644
 +				b.queues = b.qProbe > b.keepQueue()
 +				b.qProbe = 0
 +			}
- 		}
- 		b.pacingGain = pacingGain[b.cycleCurrentOffset]
- 	}
- }
- 
++		}
++		b.pacingGain = pacingGain[b.cycleCurrentOffset]
++	}
++}
++
 +func (b *bbrSender) currentCycleID(appLimited bool) uint8 {
 +	if b.mode != bbrModeProbeBw {
 +		return 0
@@ -24405,6 +24724,145 @@ index effa2fd..42dcc34 100644
 +	}
 +}
 +
+diff --git a/transport/tuic/congestion_v2/bbr_sender.go b/transport/tuic/congestion_v2/bbr_sender.go
+index effa2fd..f6f4169 100644
+--- a/transport/tuic/congestion_v2/bbr_sender.go
++++ b/transport/tuic/congestion_v2/bbr_sender.go
+@@ -294,6 +294,7 @@ type bbrSender struct {
+ 	maxDatagramSize congestion.ByteCount
+ 	// Recorded on packet sent. equivalent |unacked_packets_->bytes_in_flight()|
+ 	bytesInFlight congestion.ByteCount
++	bbrAdaptive
+ }
+ 
+ var _ congestion.CongestionControl = &bbrSender{}
+@@ -343,6 +344,7 @@ func newBbrSender(
+ 		maxCongestionWindowWithNetworkParametersAdjusted: initialMaxCongestionWindow,
+ 		maxDatagramSize: initialMaxDatagramSize,
+ 	}
++	b.initAdaptive()
+ 	b.pacer = NewPacer(b.bandwidthForPacer)
+ 	b.applyProfile(profile)
+ 
+@@ -426,6 +428,7 @@ func (b *bbrSender) OnPacketSent(
+ 		b.exitingQuiescence = true
+ 	}
+ 
++	b.onPacketSentAdaptive(sentTime, bytesInFlight, bytes, packetNumber, isRetransmittable)
+ 	b.sampler.OnPacketSent(sentTime, packetNumber, bytes, bytesInFlight, isRetransmittable)
+ }
+ 
+@@ -451,7 +454,7 @@ func (b *bbrSender) OnPacketLost(number congestion.PacketNumber, lostBytes, prio
+ 
+ // OnRetransmissionTimeout implements the SendAlgorithm interface.
+ func (b *bbrSender) OnRetransmissionTimeout(packetsRetransmitted bool) {
+-	// Do nothing.
++	b.onRetransmissionTimeoutAdaptive(packetsRetransmitted)
+ }
+ 
+ // SetMaxDatagramSize implements the SendAlgorithm interface.
+@@ -517,12 +520,8 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
+ 
+ 	// Update bytesInFlight
+ 	b.bytesInFlight = priorInFlight
+-	for _, p := range ackedPackets {
+-		b.bytesInFlight -= p.BytesAcked
+-	}
+-	for _, p := range lostPackets {
+-		b.bytesInFlight -= p.BytesLost
+-	}
++	b.onAckedPacketsAdaptive(ackedPackets)
++	b.onLostPacketsAdaptive(lostPackets)
+ 
+ 	if len(ackedPackets) != 0 {
+ 		lastAckedPacket := ackedPackets[len(ackedPackets)-1].PacketNumber
+@@ -542,12 +541,13 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
+ 	// change.
+ 	if totalBytesAckedBefore != b.sampler.TotalBytesAcked() {
+ 		if !sample.sampleIsAppLimited || sample.sampleMaxBandwidth > b.maxBandwidth.GetBest() {
+-			b.maxBandwidth.Update(sample.sampleMaxBandwidth, b.roundTripCount)
++			b.clampBandwidthSampleAdaptive(&sample)
+ 		}
+ 	}
+ 
++	var sampleSentAt monotime.Time
+ 	if sample.sampleRtt != infRTT {
+-		minRttExpired = b.maybeUpdateMinRtt(eventTime, sample.sampleRtt)
++		sampleSentAt, minRttExpired = b.onSampleRTTAdaptive(eventTime, sample.sampleRtt)
+ 	}
+ 	bytesLost = b.sampler.TotalBytesLost() - totalBytesLostBefore
+ 
+@@ -561,14 +561,16 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
+ 
+ 	// Handle logic specific to PROBE_BW mode.
+ 	if b.mode == bbrModeProbeBw {
+-		b.updateGainCyclePhase(eventTime, priorInFlight, len(lostPackets) != 0)
++		b.updateGainCyclePhaseAdaptive(eventTime, priorInFlight, len(lostPackets) != 0, sampleSentAt)
+ 	}
+ 
+ 	// Handle logic specific to STARTUP and DRAIN modes.
+-	if isRoundStart && !b.isAtFullBandwidth {
+-		b.checkIfFullBandwidthReached(&lastPacketSendState)
++	if isRoundStart {
++		b.onRoundStartAdaptive(eventTime, &lastPacketSendState)
+ 	}
+ 
++	b.stepCarefulResume(eventTime, priorInFlight)
++
+ 	b.maybeExitStartupOrDrain(eventTime)
+ 
+ 	// Handle logic specific to PROBE_RTT.
+@@ -582,6 +584,7 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
+ 	b.calculatePacingRate(bytesLost)
+ 	b.calculateCongestionWindow(bytesAcked, excessAcked)
+ 	b.calculateRecoveryWindow(bytesAcked, bytesLost)
++	b.maybeSavePathMemory(eventTime)
+ 
+ 	// Cleanup internal state.
+ 	// This is where we clean up obsolete (acked or lost) packets from the bandwidth sampler.
+@@ -668,18 +671,11 @@ func (b *bbrSender) getTargetCongestionWindow(gain float64) congestion.ByteCount
+ 
+ // The target congestion window during PROBE_RTT.
+ func (b *bbrSender) probeRttCongestionWindow() congestion.ByteCount {
+-	return b.minCongestionWindow
++	return b.probeRttCongestionWindowAdaptive()
+ }
+ 
+ func (b *bbrSender) maybeUpdateMinRtt(now monotime.Time, sampleMinRtt time.Duration) bool {
+-	// Do not expire min_rtt if none was ever available.
+-	minRttExpired := b.minRtt != 0 && now.After(b.minRttTimestamp.Add(minRttExpiry))
+-	if minRttExpired || sampleMinRtt < b.minRtt || b.minRtt == 0 {
+-		b.minRtt = sampleMinRtt
+-		b.minRttTimestamp = now
+-	}
+-
+-	return minRttExpired
++	return b.maybeUpdateMinRttAdaptive(now, sampleMinRtt, 0)
+ }
+ 
+ // Enters the STARTUP mode.
+@@ -688,6 +684,7 @@ func (b *bbrSender) enterStartupMode() {
+ 	// b.maybeTraceStateChange(logging.CongestionStateStartup)
+ 	b.pacingGain = b.highGain
+ 	b.congestionWindowGain = b.highCwndGain
++	b.onStartupResetAdaptive()
+ }
+ 
+ // Enters the PROBE_BW mode.
+@@ -699,10 +696,8 @@ func (b *bbrSender) enterProbeBandwidthMode(now monotime.Time) {
+ 	// Pick a random offset for the gain cycle out of {0, 2..7} range. 1 is
+ 	// excluded because in that case increased gain and decreased gain would not
+ 	// follow each other.
+-	b.cycleCurrentOffset = int(randv2.Int32N(congestion.PacketsPerConnectionID)) % (gainCycleLength - 1)
+-	if b.cycleCurrentOffset >= 1 {
+-		b.cycleCurrentOffset += 1
+-	}
++	b.cycleCurrentOffset = 2 + int(randv2.Int32N(congestion.PacketsPerConnectionID))%(gainCycleLength-2)
++	b.beginGainCycle(false)
+ 
+ 	b.lastCycleStart = now
+ 	b.pacingGain = pacingGain[b.cycleCurrentOffset]
+@@ -757,7 +752,11 @@ func (b *bbrSender) updateGainCyclePhase(now monotime.Time, priorInFlight conges
  // Tracks for how many round-trips the bandwidth has not increased
  // significantly.
  func (b *bbrSender) checkIfFullBandwidthReached(lastPacketSendState *sendTimeState) {
@@ -24417,43 +24875,44 @@ index effa2fd..42dcc34 100644
  		return
  	}
  
-@@ -793,47 +1941,50 @@ func (b *bbrSender) maybeExitStartupOrDrain(now monotime.Time) {
- 		// b.maybeTraceStateChange(logging.CongestionStateDrain)
- 		b.pacingGain = b.drainGain
- 		b.congestionWindowGain = b.highCwndGain
-+		b.startupDrained = false
-+		b.startupTopOpen = b.fateRuns == 0 && b.topRoundFate.lost > 0 && b.startupInflatedRounds == 0 && b.qLast <= time.Duration(float64(b.minRtt)*(bbrStartupQueueRTT-1)) && b.crCeiling == 0 && b.crState != crStateUnvalidated && b.crState != crStateValidating
-+		b.queues = b.qLast > b.keepQueue()
+@@ -780,7 +779,7 @@ func (b *bbrSender) checkIfFullBandwidthReached(lastPacketSendState *sendTimeSta
+ }
+ 
+ func (b *bbrSender) maybeAppLimited(bytesInFlight congestion.ByteCount) {
+-	if bytesInFlight < b.getTargetCongestionWindow(1) {
++	if bytesInFlight < b.getTargetCongestionWindow(1) || b.maybeAppLimitedAdaptive(bytesInFlight) {
+ 		b.sampler.OnAppLimited()
  	}
+ }
+@@ -788,57 +787,12 @@ func (b *bbrSender) maybeAppLimited(bytesInFlight congestion.ByteCount) {
+ // Transitions from STARTUP to DRAIN and from DRAIN to PROBE_BW if
+ // appropriate.
+ func (b *bbrSender) maybeExitStartupOrDrain(now monotime.Time) {
+-	if b.mode == bbrModeStartup && b.isAtFullBandwidth {
+-		b.mode = bbrModeDrain
+-		// b.maybeTraceStateChange(logging.CongestionStateDrain)
+-		b.pacingGain = b.drainGain
+-		b.congestionWindowGain = b.highCwndGain
+-	}
 -	if b.mode == bbrModeDrain && b.bytesInFlight <= b.getTargetCongestionWindow(1) {
 -		b.enterProbeBandwidthMode(now)
-+	if b.mode == bbrModeDrain && b.bytesInFlight <= b.getTargetCongestionWindow(b.lossFactor()) {
-+		b.startupDrained = true
-+		if b.startupTopOpen {
-+			b.pacingGain = pacingGain[1]
-+		} else {
-+			b.enterProbeBandwidthMode(now)
-+			if !b.lastSampleIsAppLimited && b.tripRtt > 0 && b.held(b.tripRtt) {
-+				b.askProbeRTT(1.0)
-+			}
-+		}
- 	}
+-	}
++	b.maybeExitStartupOrDrainAdaptive(now)
  }
  
  // Decides whether to enter or exit PROBE_RTT.
  func (b *bbrSender) maybeEnterOrExitProbeRtt(now monotime.Time, isRoundStart, minRttExpired bool) {
- 	if minRttExpired && !b.exitingQuiescence && b.mode != bbrModeProbeRtt {
+-	if minRttExpired && !b.exitingQuiescence && b.mode != bbrModeProbeRtt {
 -		b.mode = bbrModeProbeRtt
 -		// b.maybeTraceStateChange(logging.CongestionStateProbRtt)
 -		b.pacingGain = 1.0
 -		// Do not decide on the time to exit PROBE_RTT until the |bytes_in_flight|
 -		// is at the target small value.
 -		b.exitProbeRttAt = 0
-+		b.askProbeRTT(0.5)
- 	}
- 
- 	if b.mode == bbrModeProbeRtt {
- 		b.sampler.OnAppLimited()
+-	}
+-
+-	if b.mode == bbrModeProbeRtt {
+-		b.sampler.OnAppLimited()
 -		// b.maybeTraceStateChange(logging.CongestionStateApplicationLimited)
 -
 -		if b.exitProbeRttAt.IsZero() {
@@ -24463,20 +24922,12 @@ index effa2fd..42dcc34 100644
 -			// packet.
 -			if b.bytesInFlight < b.probeRttCongestionWindow()+congestion.MaxPacketBufferSize {
 -				b.exitProbeRttAt = now.Add(probeRttTime)
-+
-+		if b.probeRttFromRound == 0 {
-+			if b.bytesInFlight <= b.probeRttCongestionWindow()+congestion.MaxPacketBufferSize {
-+				b.probeRttFromRound = b.roundTripCount + 1
- 				b.probeRttRoundPassed = false
-+				b.exitProbeRttAt = now
- 			}
+-				b.probeRttRoundPassed = false
+-			}
 -		} else {
 -			if isRoundStart {
 -				b.probeRttRoundPassed = true
-+		} else if isRoundStart && b.roundTripCount >= b.probeRttFromRound {
-+			if b.probeRttMin > 0 {
-+				b.minRtt = b.probeRttMin
- 			}
+-			}
 -			if now.Sub(b.exitProbeRttAt) >= 0 && b.probeRttRoundPassed {
 -				b.minRttTimestamp = now
 -				if !b.isAtFullBandwidth {
@@ -24484,18 +24935,16 @@ index effa2fd..42dcc34 100644
 -				} else {
 -					b.enterProbeBandwidthMode(now)
 -				}
-+			b.tripRtt = b.minRtt
-+			b.ownRtt = b.minRtt
-+			b.minRttTimestamp = now
-+			b.probeRttFromRound = 0
-+			if !b.isAtFullBandwidth {
-+				b.enterStartupMode()
-+			} else {
-+				b.enterProbeBandwidthMode(now)
- 			}
- 		}
- 	}
-@@ -848,6 +1999,10 @@ func (b *bbrSender) updateRecoveryState(lastAckedPacket congestion.PacketNumber,
+-			}
+-		}
+-	}
+-
+-	b.exitingQuiescence = false
++	b.maybeEnterOrExitProbeRttAdaptive(now, isRoundStart, minRttExpired)
+ }
+ 
+ // Determines whether BBR needs to enter, exit or advance state of the
+@@ -848,6 +802,10 @@ func (b *bbrSender) updateRecoveryState(lastAckedPacket congestion.PacketNumber,
  	if !b.isAtFullBandwidth {
  		return
  	}
@@ -24506,77 +24955,50 @@ index effa2fd..42dcc34 100644
  
  	// Exit recovery when there are no losses for a round.
  	if hasLosses {
-@@ -884,8 +2039,15 @@ func (b *bbrSender) calculatePacingRate(bytesLost congestion.ByteCount) {
+@@ -884,8 +842,8 @@ func (b *bbrSender) calculatePacingRate(bytesLost congestion.ByteCount) {
  		return
  	}
  
 -	targetRate := Bandwidth(b.pacingGain * float64(b.bandwidthEstimate()))
 -	if b.isAtFullBandwidth {
-+	bw := float64(b.bandwidthEstimate()) * (1.0 - bbrPacingMargin)
-+	var targetRate Bandwidth
-+	if b.mode == bbrModeProbeBw && b.pacingGain < 1.0 {
-+		// Never inflate pacing during drain with lossFactor.
-+		targetRate = Bandwidth(b.pacingGain * bw)
-+	} else {
-+		targetRate = Bandwidth(b.pacingGain * bw * b.lossFactor())
-+	}
-+	if b.isAtFullBandwidth || b.crState == crStateUnvalidated {
++	targetRate, force := b.targetPacingRateAdaptive()
++	if force {
  		b.pacingRate = targetRate
  		return
  	}
-@@ -924,7 +2086,17 @@ func (b *bbrSender) calculateCongestionWindow(bytesAcked, excessAcked congestion
+@@ -924,7 +882,7 @@ func (b *bbrSender) calculateCongestionWindow(bytesAcked, excessAcked congestion
  		return
  	}
  
 -	targetWindow := b.getTargetCongestionWindow(b.congestionWindowGain)
-+	targetWindow := b.getTargetCongestionWindow(b.congestionWindowGain * b.lossFactor())
-+	if b.mode == bbrModeProbeBw && b.ownRtt > 0 && b.ownRtt < b.minRtt {
-+		targetWindow = congestion.ByteCount(float64(bdpFromRttAndBandwidth(b.minRtt+b.ownRtt, b.bandwidthEstimate())) * b.lossFactor())
-+		if targetWindow < b.minCongestionWindow {
-+			targetWindow = b.minCongestionWindow
-+		}
-+	} else if b.mode == bbrModeStartup && b.minRtt > 0 && b.tripRtt > b.minRtt {
-+		// Account once for a queue held by competing flows during startup.
-+		extra := bdpFromRttAndBandwidth(b.tripRtt-b.minRtt, b.bandwidthEstimate())
-+		targetWindow += extra
-+	}
++	targetWindow := b.targetCongestionWindowAdaptive()
  	if b.isAtFullBandwidth {
  		// Add the max recently measured ack aggregation to CWND.
  		targetWindow += b.sampler.MaxAckHeight()
-@@ -946,6 +2118,10 @@ func (b *bbrSender) calculateCongestionWindow(bytesAcked, excessAcked congestion
+@@ -945,6 +903,9 @@ func (b *bbrSender) calculateCongestionWindow(bytesAcked, excessAcked congestion
+ 		// window.
  		b.congestionWindow += bytesAcked
  	}
- 
 +	if !b.isAtFullBandwidth && !b.hasNoAppLimitedSample && b.congestionWindow < b.initialCongestionWindow {
 +		b.congestionWindow = b.initialCongestionWindow
 +	}
-+
+ 
  	// Enforce the limits on the congestion window.
  	b.congestionWindow = Max(b.congestionWindow, b.minCongestionWindow)
- 	b.congestionWindow = Min(b.congestionWindow, b.maxCongestionWindow)
-@@ -990,14 +2166,19 @@ func (b *bbrSender) shouldExitStartupDueToLoss(lastPacketSendState *sendTimeStat
+@@ -989,15 +950,7 @@ func (b *bbrSender) shouldExitStartupDueToLoss(lastPacketSendState *sendTimeStat
+ 		return false
  	}
  
- 	inflightAtSend := lastPacketSendState.bytesInFlight
+-	inflightAtSend := lastPacketSendState.bytesInFlight
 -
 -	if inflightAtSend > 0 && b.bytesLostInRound > 0 {
 -		if b.bytesLostInRound > congestion.ByteCount(float64(inflightAtSend)*quicBbr2DefaultLossThreshold) {
 -			return true
 -		}
-+	if inflightAtSend <= 0 || b.bytesLostInRound <= 0 || b.maxDatagramSize <= 0 {
- 		return false
- 	}
+-		return false
+-	}
 -	return false
-+	lostPkts := float64(b.bytesLostInRound) / float64(b.maxDatagramSize)
-+	totalPkts := float64(inflightAtSend) / float64(b.maxDatagramSize)
-+	if totalPkts < 1.0 {
-+		totalPkts = 1.0
-+	}
-+	excess := lostPkts - 0.5 - quicBbr2DefaultLossThreshold*totalPkts
-+	if excess <= 0 {
-+		return false
-+	}
-+	return excess*excess > 2.75*quicBbr2DefaultLossThreshold*(1.0-quicBbr2DefaultLossThreshold)*totalPkts
++	return b.shouldExitStartupDueToLossAdaptive(lastPacketSendState)
  }
  
  func bdpFromRttAndBandwidth(rtt time.Duration, bandwidth Bandwidth) congestion.ByteCount {

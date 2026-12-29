@@ -1,7 +1,7 @@
-From a6361c9402f28bc51cd0273137f016634871f72c Mon Sep 17 00:00:00 2001
+From 2b5c2d2cb303b2306581e6b12f17005dcc3138ab Mon Sep 17 00:00:00 2001
 From: Syncony <110027245+Syncony@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 13:40:01 +0800
-Subject: [PATCH 3/4] feat(outbound): preconnect keeps TCP conns to the proxy
+Subject: [PATCH] feat(outbound): preconnect keeps TCP conns to the proxy
  server warm
 
 Add a preconnect: N option to every proxy (capped at 32). While the
@@ -27,15 +27,14 @@ lifetimes recover faster, and both idle stop and proxy Close() cancel
 in-flight dials and drain the pool immediately.
 ---
  adapter/adapter.go                   |   3 +-
- adapter/outbound/base.go             |  23 +-
+ adapter/outbound/base.go             |  10 +-
  adapter/outbound/gost_relay.go       |   3 +-
- adapter/outbound/singmux.go          |  12 +
- adapter/outbound/warm.go             | 544 +++++++++++++++++++
+ adapter/outbound/warm.go             | 569 ++++++++++++++++++++
  adapter/outbound/warm_probe_other.go |  94 ++++
  adapter/outbound/warm_probe_unix.go  |  43 ++
  adapter/outbound/warm_test.go        | 776 +++++++++++++++++++++++++++
  constant/healthcheck.go              |  16 +
- 9 files changed, 1511 insertions(+), 3 deletions(-)
+ 8 files changed, 1511 insertions(+), 3 deletions(-)
  create mode 100644 adapter/outbound/warm.go
  create mode 100644 adapter/outbound/warm_probe_other.go
  create mode 100644 adapter/outbound/warm_probe_unix.go
@@ -57,39 +56,18 @@ index 422232b..f2ac89b 100644
  		return
  	}
 diff --git a/adapter/outbound/base.go b/adapter/outbound/base.go
-index d6942ba..e0954e6 100644
+index d6942ba..d82f803 100644
 --- a/adapter/outbound/base.go
 +++ b/adapter/outbound/base.go
-@@ -4,6 +4,7 @@ import (
- 	"context"
- 	"encoding/json"
- 	"fmt"
-+	"io"
- 	"net"
- 	"runtime"
- 	"sync"
-@@ -186,7 +187,20 @@ func (b *Base) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
- 	return nil
+@@ -187,6 +187,7 @@ func (b *Base) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
  }
  
-+func (b *Base) closeDialer() {
-+	if c, ok := b.dialer.(io.Closer); ok {
-+		_ = c.Close()
-+	}
-+}
-+
-+func (b *Base) bindWarmDialer() {
-+	if w, ok := b.dialer.(*warmDialer); ok {
-+		w.bindAddr(b.addr)
-+	}
-+}
-+
  func (b *Base) Close() error {
 +	b.closeDialer()
  	return nil
  }
  
-@@ -197,6 +211,7 @@ type BasicOption struct {
+@@ -197,6 +198,7 @@ type BasicOption struct {
  	RoutingMark int         `proxy:"routing-mark,omitempty"`
  	IPVersion   C.DNSPrefer `proxy:"ip-version,omitempty"`
  	DialerProxy string      `proxy:"dialer-proxy,omitempty"` // don't apply this option into groups, but can set a group name in a proxy
@@ -97,7 +75,7 @@ index d6942ba..e0954e6 100644
  
  	//
  	// The following parameters are used internally, assign value by the structure decoder are disallowed
-@@ -215,7 +230,7 @@ func (b *BasicOption) NewDialer(opts []dialer.Option) C.Dialer {
+@@ -215,7 +217,7 @@ func (b *BasicOption) NewDialer(opts []dialer.Option) C.Dialer {
  			cDialer = dialer.NewDialer(opts...)
  		}
  	}
@@ -106,7 +84,7 @@ index d6942ba..e0954e6 100644
  }
  
  func (b *BasicOption) NewTunnel() C.Tunnel {
-@@ -403,11 +418,17 @@ func (p *autoCloseProxyAdapter) Close() error {
+@@ -403,11 +405,17 @@ func (p *autoCloseProxyAdapter) Close() error {
  		log.Debugln("Closing outdated proxy [%s]", p.Name())
  		runtime.SetFinalizer(p, nil)
  		p.closeErr = p.ProxyAdapter.Close()
@@ -138,39 +116,17 @@ index 2eb92c8..49e0ae8 100644
  		Server:            option.Server,
  		Port:              option.Port,
  		Forward:           option.Forward,
-diff --git a/adapter/outbound/singmux.go b/adapter/outbound/singmux.go
-index 57a64c2..7c65f46 100644
---- a/adapter/outbound/singmux.go
-+++ b/adapter/outbound/singmux.go
-@@ -91,6 +91,18 @@ func (s *SingMux) Close() error {
- 	return s.ProxyAdapter.Close()
- }
- 
-+func (s *SingMux) bindWarmDialer() {
-+	if b, ok := s.ProxyAdapter.(interface{ bindWarmDialer() }); ok {
-+		b.bindWarmDialer()
-+	}
-+}
-+
-+func (s *SingMux) closeDialer() {
-+	if b, ok := s.ProxyAdapter.(interface{ closeDialer() }); ok {
-+		b.closeDialer()
-+	}
-+}
-+
- func NewSingMux(option SingMuxOption, proxy ProxyAdapter) (ProxyAdapter, error) {
- 	// TODO
- 	// "TCP Brutal is only supported on Linux-based systems"
 diff --git a/adapter/outbound/warm.go b/adapter/outbound/warm.go
 new file mode 100644
-index 0000000..0a626e6
+index 0000000..7f00c22
 --- /dev/null
 +++ b/adapter/outbound/warm.go
-@@ -0,0 +1,544 @@
+@@ -0,0 +1,569 @@
 +package outbound
 +
 +import (
 +	"context"
++	"io"
 +	"net"
 +	"sync"
 +	"time"
@@ -710,6 +666,30 @@ index 0000000..0a626e6
 +		c, _ = u.Upstream().(net.Conn)
 +	}
 +	return nil
++}
++
++func (b *Base) closeDialer() {
++	if c, ok := b.dialer.(io.Closer); ok {
++		_ = c.Close()
++	}
++}
++
++func (b *Base) bindWarmDialer() {
++	if w, ok := b.dialer.(*warmDialer); ok {
++		w.bindAddr(b.addr)
++	}
++}
++
++func (s *SingMux) bindWarmDialer() {
++	if b, ok := s.ProxyAdapter.(interface{ bindWarmDialer() }); ok {
++		b.bindWarmDialer()
++	}
++}
++
++func (s *SingMux) closeDialer() {
++	if b, ok := s.ProxyAdapter.(interface{ closeDialer() }); ok {
++		b.closeDialer()
++	}
 +}
 diff --git a/adapter/outbound/warm_probe_other.go b/adapter/outbound/warm_probe_other.go
 new file mode 100644

@@ -1,0 +1,53 @@
+diff --git a/hysteria2/service.go b/hysteria2/service.go
+index 162fb49..fcb7879 100644
+--- a/hysteria2/service.go
++++ b/hysteria2/service.go
+@@ -44,6 +44,7 @@ type ServiceOptions struct {
+ 	Handler               ServerHandler
+ 	MasqueradeHandler     http.Handler
+ 	RealmOptions          *realm.Options
++	ObfsWrapper           func(net.PacketConn) (net.PacketConn, error)
+ 	SetBBRCongestion      SetCongestionControllerFunc
+ 	UdpMTU                int
+ }
+@@ -73,6 +74,7 @@ type Service[U comparable] struct {
+ 	masqueradeHandler     http.Handler
+ 	quicListener          io.Closer
+ 	realmServer           *realm.Server
++	obfsWrapper           func(net.PacketConn) (net.PacketConn, error)
+ 	setBBRCongestion      SetCongestionControllerFunc
+ 	udpMTU                int
+ }
+@@ -83,7 +85,9 @@ func NewService[U comparable](options ServiceOptions) (*Service[U], error) {
+ 		quicConfig = options.QUICConfig
+ 	}
+ 	quicConfig.DisablePathManager = true // for port hopping
+-	quicConfig.DisablePathMTUDiscovery = !(runtime.GOOS == "windows" || runtime.GOOS == "linux" || runtime.GOOS == "android" || runtime.GOOS == "darwin")
++	if !quicConfig.DisablePathMTUDiscovery {
++		quicConfig.DisablePathMTUDiscovery = !(runtime.GOOS == "windows" || runtime.GOOS == "linux" || runtime.GOOS == "android" || runtime.GOOS == "darwin")
++	}
+ 	quicConfig.EnableDatagrams = !options.UDPDisabled
+ 	if quicConfig.MaxIncomingStreams == 0 {
+ 		quicConfig.MaxIncomingStreams = 1 << 60
+@@ -150,6 +154,7 @@ func NewService[U comparable](options ServiceOptions) (*Service[U], error) {
+ 		handler:               options.Handler,
+ 		masqueradeHandler:     options.MasqueradeHandler,
+ 		realmServer:           realmServer,
++		obfsWrapper:           options.ObfsWrapper,
+ 		setBBRCongestion:      options.SetBBRCongestion,
+ 		udpMTU:                options.UdpMTU,
+ 	}, nil
+@@ -187,7 +192,12 @@ func (s *Service[U]) startWithRealm(conn net.PacketConn) error {
+ 		return E.Cause(err, "start realm server")
+ 	}
+ 	var quicConn net.PacketConn = punchConn
+-	if s.geckoPassword != "" {
++	if s.obfsWrapper != nil {
++		quicConn, err = s.obfsWrapper(quicConn)
++		if err != nil {
++			return E.Errors(err, s.realmServer.Close())
++		}
++	} else if s.geckoPassword != "" {
+ 		quicConn = NewGeckoConn(quicConn, []byte(s.geckoPassword), s.geckoMinPacketSize, s.geckoMaxPacketSize)
+ 	} else if s.salamanderPassword != "" {
+ 		quicConn = NewSalamanderConn(quicConn, []byte(s.salamanderPassword))
