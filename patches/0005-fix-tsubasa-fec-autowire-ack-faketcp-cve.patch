@@ -1,0 +1,2941 @@
+From 9ffdff733180282ba700ef4fa0cae1d5395fa597 Mon Sep 17 00:00:00 2001
+From: Syncony <110027245+Syncony@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 23:39:52 +0800
+Subject: [PATCH] fix(tsubasa): absorb verified FEC, autowire, late-ACK,
+ FakeTCP and CVE hardening
+
+- Add SSSE3/GFNI128 grouped FEC sum kernels and ARM64 PMULL kernels.
+- Add autowire fell/share recovery to clear failed-trial backoff.
+- Credit late same-high ACKs in path loss estimation.
+- Keep FakeTCP SYN retries after RST and report refused peers.
+- Install best-effort nftables ICMP guard for CVE-2026-157840.
+
+---
+ transport/hysteria/tsubasa/autowire.go        |  40 +-
+ transport/hysteria/tsubasa/faketcp.go         |  10 +-
+ transport/hysteria/tsubasa/faketcp_fw.go      |  66 ++
+ transport/hysteria/tsubasa/faketcp_linux.go   |  49 +-
+ transport/hysteria/tsubasa/faketcp_windows.go |   3 +
+ .../hysteria/tsubasa/fec_extra_amd64_test.go  |  71 ++
+ .../hysteria/tsubasa/fec_extra_arm64_test.go  |  60 ++
+ .../hysteria/tsubasa/fec_kernel_amd64.go      |  65 +-
+ .../hysteria/tsubasa/fec_kernel_arm64.go      | 216 +++-
+ transport/hysteria/tsubasa/fec_sum128_amd64.s | 931 +++++++++++++++++
+ transport/hysteria/tsubasa/fec_sum_arm64.s    | 939 ++++++++++++++++++
+ transport/hysteria/tsubasa/proto.go           |  23 +-
+ .../tsubasa/tsubasa_hardening_test.go         | 141 +++
+ 13 files changed, 2527 insertions(+), 87 deletions(-)
+ create mode 100644 transport/hysteria/tsubasa/fec_extra_amd64_test.go
+ create mode 100644 transport/hysteria/tsubasa/fec_extra_arm64_test.go
+ create mode 100644 transport/hysteria/tsubasa/fec_sum128_amd64.s
+ create mode 100644 transport/hysteria/tsubasa/fec_sum_arm64.s
+ create mode 100644 transport/hysteria/tsubasa/tsubasa_hardening_test.go
+
+diff --git a/transport/hysteria/tsubasa/autowire.go b/transport/hysteria/tsubasa/autowire.go
+index d95c2b2..6bf0602 100644
+--- a/transport/hysteria/tsubasa/autowire.go
++++ b/transport/hysteria/tsubasa/autowire.go
+@@ -1,6 +1,9 @@
+ package tsubasa
+ 
+-import "time"
++import (
++	"slices"
++	"time"
++)
+ 
+ // tsAutoWire decides when a client with faketcpAuto enabled should trial
+ // FakeTCP over apartPath, confirm the gain back on UDP, and return to UDP
+@@ -14,6 +17,8 @@ type tsAutoWire struct {
+ 	tried []tsAutoTick
+ 	dead  bool
+ 
++	share float64
++
+ 	wait int
+ 	rest int
+ 
+@@ -70,7 +75,7 @@ const (
+ 	tsFirstFlight = 32 * 1400
+ )
+ 
+-func newTsAutoWire() *tsAutoWire { return &tsAutoWire{wait: tsAutoFirst} }
++func newTsAutoWire() *tsAutoWire { return &tsAutoWire{wait: tsAutoFirst, share: 1} }
+ 
+ func (a *tsAutoWire) pause(d time.Duration) {
+ 	n := int(d / tsAutoEvery)
+@@ -114,6 +119,9 @@ func (a *tsAutoWire) step(in tsAutoIn) tsAutoAct {
+ 		if len(a.past) > tsAutoPast {
+ 			a.past = a.past[1:]
+ 		}
++		if a.fell(in.lossy) {
++			a.past, a.rest = a.past[len(a.past)-tsAutoTicks:], 0
++		}
+ 	}
+ 	switch a.phase {
+ 	case tsAutoSteady:
+@@ -157,6 +165,7 @@ func (a *tsAutoWire) step(in tsAutoIn) tsAutoAct {
+ 			return tsActNone
+ 		}
+ 		if lo, hi := tsAutoSpan(a.past); !tsAutoBetter(t, lo, hi) {
++			a.share, a.past = tsAutoShare(t, a.past), nil
+ 			a.nothing(true)
+ 			return a.move()
+ 		}
+@@ -176,7 +185,7 @@ func (a *tsAutoWire) step(in tsAutoIn) tsAutoAct {
+ 		}
+ 		a.phase, a.rest = tsAutoSteady, tsAutoMost*tsAutoFirst
+ 		if tsAutoWorse(t, lo, hi) {
+-			a.past, a.tried = a.tried, nil
++			a.past, a.tried, a.share = a.tried, nil, tsAutoShare(t, a.tried)
+ 			return a.move()
+ 		}
+ 		a.tried = nil
+@@ -185,7 +194,7 @@ func (a *tsAutoWire) step(in tsAutoIn) tsAutoAct {
+ }
+ 
+ func (a *tsAutoWire) try() tsAutoAct {
+-	a.phase, a.tried = tsAutoTrial, nil
++	a.phase, a.tried, a.share = tsAutoTrial, nil, 1
+ 	if a.dead {
+ 		a.phase, a.past, a.rest, a.wait = tsAutoSteady, nil, tsAutoFirst, 2*tsAutoFirst
+ 	}
+@@ -212,6 +221,29 @@ func (a *tsAutoWire) nothing(trial bool) {
+ 	}
+ }
+ 
++func (a *tsAutoWire) fell(lossy bool) bool {
++	n := max(len(a.past)-tsAutoTicks, 0)
++	before := tsAutoTransfer(a.past[:n])
++	if len(before) < tsAutoTicks {
++		return false
++	}
++	for _, t := range a.past[n:] {
++		if t.bytes == 0 || !t.asked && !lossy || tsAutoShare(t, before) >= min(a.share, 0.5) {
++			return false
++		}
++	}
++	return true
++}
++
++func tsAutoShare(t tsAutoTick, ts []tsAutoTick) float64 {
++	bytes := make([]uint64, len(ts))
++	for i := range ts {
++		bytes[i] = ts[i].bytes
++	}
++	slices.Sort(bytes)
++	return float64(t.bytes) / float64(max(bytes[len(bytes)/2], 1))
++}
++
+ func tsAutoSpan(ts []tsAutoTick) (lo, hi tsAutoTick) {
+ 	if len(ts) == 0 {
+ 		return lo, hi
+diff --git a/transport/hysteria/tsubasa/faketcp.go b/transport/hysteria/tsubasa/faketcp.go
+index fd90cc4..43c15ff 100644
+--- a/transport/hysteria/tsubasa/faketcp.go
++++ b/transport/hysteria/tsubasa/faketcp.go
+@@ -752,6 +752,7 @@ type tsFakeTCPEndpoint struct {
+ 	ipID          uint16
+ 	loosened      bool
+ 	lastChallenge time.Time
++	no            bool
+ }
+ 
+ func newTSFakeTCPEndpointV4(localIP [4]byte, localPort uint16, remoteIP [4]byte, remotePort uint16, isn uint32, isServer bool) *tsFakeTCPEndpoint {
+@@ -938,6 +939,12 @@ func (e *tsFakeTCPEndpoint) isClosed() bool {
+ 	return e.st == tsFTStateClosed
+ }
+ 
++func (e *tsFakeTCPEndpoint) refused() bool {
++	e.mu.Lock()
++	defer e.mu.Unlock()
++	return e.no
++}
++
+ func (e *tsFakeTCPEndpoint) shouldResetForSYN(synSeq uint32) bool {
+ 	e.mu.Lock()
+ 	defer e.mu.Unlock()
+@@ -1028,6 +1035,7 @@ func (e *tsFakeTCPEndpoint) OnPacketTrusted(raw []byte, csumValid bool) (send []
+ 		e.rcvSeq = s.seq + 1
+ 		e.sndSeq = e.synSeq + 1
+ 		e.st = tsFTStateEstab
++		e.no = false
+ 		e.noteEstablishedLocked()
+ 		return [][]byte{e.seg(tsFakeTCPFlagACK, nil)}, nil
+ 	}
+@@ -1059,7 +1067,7 @@ func (e *tsFakeTCPEndpoint) onReset(s tsFakeTCPSegment) [][]byte {
+ 	switch e.st {
+ 	case tsFTStateSynSent:
+ 		if s.flags&tsFakeTCPFlagACK != 0 && s.ack == e.synSeq+1 {
+-			e.st = tsFTStateClosed
++			e.no = true
+ 		}
+ 	case tsFTStateSynRcvd:
+ 		if s.seq == e.rcvSeq {
+diff --git a/transport/hysteria/tsubasa/faketcp_fw.go b/transport/hysteria/tsubasa/faketcp_fw.go
+index 7a8ff43..1708027 100644
+--- a/transport/hysteria/tsubasa/faketcp_fw.go
++++ b/transport/hysteria/tsubasa/faketcp_fw.go
+@@ -7,6 +7,7 @@ import (
+ 	"os"
+ 	"os/exec"
+ 	"strings"
++	"sync"
+ )
+ 
+ const tsFakeTCPRSTComment = "tsubasa-faketcp-rst-drop"
+@@ -204,3 +205,68 @@ func tsAddFakeTCPRSTDrop(ranges []tsPortRange, isV6 bool) (*tsFakeTCPRSTRule, er
+ 
+ 	return nil, fmt.Errorf("tsubasa faketcp: need %s or nft to drop kernel RSTs (nft: %v)", iptName, tier2Err)
+ }
++
++const tsCVEICMPTable = "tsubasa_faketcp_icmp_guard"
++
++// tsAddCVEICMPGuard installs the nftables guard for CVE-2026-157840 on Linux
++// kernels before 7.4: forged ICMP errors from outside about 127.0.0.0/8 packets.
++func tsAddCVEICMPGuard() (*tsFakeTCPRSTRule, error) {
++	nftBin, err := tsFWLookPath("nft")
++	if err != nil {
++		return nil, err
++	}
++	if _, err := tsFWExec(nftBin, "list", "table", "inet", tsCVEICMPTable); err == nil {
++		return &tsFakeTCPRSTRule{}, nil
++	}
++	cmds := [][]string{
++		{"add", "table", "inet", tsCVEICMPTable},
++		{"add", "chain", "inet", tsCVEICMPTable, "pre", "{ type filter hook prerouting priority -150 ; }"},
++		{"add", "rule", "inet", tsCVEICMPTable, "pre", "meta", "l4proto", "icmp", "icmp", "type", "{ destination-unreachable, redirect, time-exceeded, parameter-problem }", "iifname", "!=", "lo", "@th,160,8", "127", "drop"},
++	}
++	for _, args := range cmds {
++		if out, err := tsFWExec(nftBin, args...); err != nil {
++			_, _ = tsFWExec(nftBin, "delete", "table", "inet", tsCVEICMPTable)
++			return nil, fmt.Errorf("tsubasa faketcp: nft %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
++		}
++	}
++	return &tsFakeTCPRSTRule{
++		cleanups: []tsFakeTCPCleanup{{bin: nftBin, args: []string{"delete", "table", "inet", tsCVEICMPTable}}},
++	}, nil
++}
++
++type tsCVEICMPGuard struct {
++	rule *tsFakeTCPRSTRule
++	refs int
++}
++
++var (
++	tsCVEICMPGuardMu      sync.Mutex
++	tsCVEICMPGuardCurrent *tsCVEICMPGuard
++)
++
++func tsAcquireCVEICMPGuard() *tsCVEICMPGuard {
++	tsCVEICMPGuardMu.Lock()
++	defer tsCVEICMPGuardMu.Unlock()
++	if tsCVEICMPGuardCurrent == nil {
++		rule, err := tsAddCVEICMPGuard()
++		if err != nil {
++			return nil
++		}
++		tsCVEICMPGuardCurrent = &tsCVEICMPGuard{rule: rule}
++	}
++	tsCVEICMPGuardCurrent.refs++
++	return tsCVEICMPGuardCurrent
++}
++
++func (g *tsCVEICMPGuard) release() {
++	if g == nil {
++		return
++	}
++	tsCVEICMPGuardMu.Lock()
++	defer tsCVEICMPGuardMu.Unlock()
++	g.refs--
++	if g.refs <= 0 && tsCVEICMPGuardCurrent == g {
++		_ = g.rule.Close()
++		tsCVEICMPGuardCurrent = nil
++	}
++}
+diff --git a/transport/hysteria/tsubasa/faketcp_linux.go b/transport/hysteria/tsubasa/faketcp_linux.go
+index 023a9da..919134a 100644
+--- a/transport/hysteria/tsubasa/faketcp_linux.go
++++ b/transport/hysteria/tsubasa/faketcp_linux.go
+@@ -149,16 +149,17 @@ type tsFakeTCPRawItem struct {
+ }
+ 
+ type tsFakeTCPRawSock struct {
+-	fd       int
+-	isV6     bool
+-	ranges   []tsPortRange
+-	rstRule  *tsFakeTCPRSTRule
+-	heldFDs  []int
+-	pieces   *tsFakeTCPPieces
+-	closed   chan struct{}
+-	closeMu  sync.RWMutex
+-	once     sync.Once
+-	onPacket func(src netip.AddrPort, dstIP4 [4]byte, seg tsFakeTCPSegment, raw []byte)
++	fd        int
++	isV6      bool
++	ranges    []tsPortRange
++	rstRule   *tsFakeTCPRSTRule
++	icmpGuard *tsCVEICMPGuard
++	heldFDs   []int
++	pieces    *tsFakeTCPPieces
++	closed    chan struct{}
++	closeMu   sync.RWMutex
++	once      sync.Once
++	onPacket  func(src netip.AddrPort, dstIP4 [4]byte, seg tsFakeTCPSegment, raw []byte)
+ }
+ 
+ const tsMaxHoldPorts = 128
+@@ -355,19 +356,24 @@ func openTSFakeTCPRawSock(
+ 			}
+ 		}
+ 	}
++	var icmpGuard *tsCVEICMPGuard
++	if suppressRST {
++		icmpGuard = tsAcquireCVEICMPGuard()
++	}
+ 	var pieces *tsFakeTCPPieces
+ 	if enablePieces {
+ 		pieces = tsOpenFakeTCPPieces(isV6, iface, mark)
+ 	}
+ 	return &tsFakeTCPRawSock{
+-		fd:       fd,
+-		isV6:     isV6,
+-		ranges:   ranges,
+-		rstRule:  rstRule,
+-		heldFDs:  heldFDs,
+-		pieces:   pieces,
+-		closed:   make(chan struct{}),
+-		onPacket: onPacket,
++		fd:        fd,
++		isV6:      isV6,
++		ranges:    ranges,
++		rstRule:   rstRule,
++		icmpGuard: icmpGuard,
++		heldFDs:   heldFDs,
++		pieces:    pieces,
++		closed:    make(chan struct{}),
++		onPacket:  onPacket,
+ 	}, nil
+ }
+ 
+@@ -508,6 +514,10 @@ func (s *tsFakeTCPRawSock) close() {
+ 		if s.rstRule != nil {
+ 			_ = s.rstRule.Close()
+ 		}
++		if s.icmpGuard != nil {
++			s.icmpGuard.release()
++			s.icmpGuard = nil
++		}
+ 		for _, fd := range s.heldFDs {
+ 			_ = syscall.Close(fd)
+ 		}
+@@ -737,6 +747,9 @@ func (p *tsFakeTCPClientPool) DialPathTo(target net.Addr) (net.PacketConn, error
+ 		}
+ 	}
+ 	_ = c.Close()
++	if ep.refused() {
++		return nil, fmt.Errorf("tsubasa faketcp: nobody listens there for TCP")
++	}
+ 	return nil, fmt.Errorf("tsubasa faketcp: handshake to %v timed out", ap)
+ }
+ 
+diff --git a/transport/hysteria/tsubasa/faketcp_windows.go b/transport/hysteria/tsubasa/faketcp_windows.go
+index 179fbf0..707ba8b 100644
+--- a/transport/hysteria/tsubasa/faketcp_windows.go
++++ b/transport/hysteria/tsubasa/faketcp_windows.go
+@@ -1074,6 +1074,9 @@ func (p *tsFakeTCPWinClientPool) DialPathTo(target net.Addr) (net.PacketConn, er
+ 		}
+ 	}
+ 	_ = c.Close()
++	if ep.refused() {
++		return nil, fmt.Errorf("tsubasa faketcp: nobody listens there for TCP")
++	}
+ 	return nil, fmt.Errorf("tsubasa faketcp: handshake to %v timed out", ap)
+ }
+ 
+diff --git a/transport/hysteria/tsubasa/fec_extra_amd64_test.go b/transport/hysteria/tsubasa/fec_extra_amd64_test.go
+new file mode 100644
+index 0000000..4a6901e
+--- /dev/null
++++ b/transport/hysteria/tsubasa/fec_extra_amd64_test.go
+@@ -0,0 +1,71 @@
++//go:build amd64 && !purego
++
++package tsubasa
++
++import (
++	"math/rand"
++	"testing"
++)
++
++func TestExtraAmd64SumKernels(t *testing.T) {
++	rng := rand.New(rand.NewSource(7))
++	for _, n := range []int{16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 1400} {
++		srcs := make([][]byte, 3)
++		for i := range srcs {
++			srcs[i] = make([]byte, n)
++			rng.Read(srcs[i])
++		}
++		srcPtrs := make([]*byte, len(srcs)+fecSumAhead)
++		for i := range srcPtrs {
++			srcPtrs[i] = &srcs[i%len(srcs)][0]
++		}
++		coef := make([]byte, 4*len(srcs))
++		for i := range srcs {
++			for j := 0; j < 4; j++ {
++				coef[i*4+j] = byte(1 + rng.Intn(255))
++			}
++		}
++		base := make([][]byte, 4)
++		for j := range base {
++			base[j] = make([]byte, n)
++			rng.Read(base[j])
++		}
++		run := func(name string, r int, call func(dsts *[4]*byte)) {
++			dsts := make([][]byte, 4)
++			for j := range dsts {
++				dsts[j] = append([]byte(nil), base[j]...)
++			}
++			var to [4]*byte
++			for j := 0; j < 4; j++ {
++				to[j] = &dsts[j][0]
++			}
++			call(&to)
++			for j := 0; j < r; j++ {
++				want := append([]byte(nil), base[j]...)
++				for i := range srcs {
++					c := coef[i*4+j]
++					for x := 0; x < n; x++ {
++						want[x] ^= gfMulTable[c][srcs[i][x]]
++					}
++				}
++				for x := 0; x < n; x++ {
++					if dsts[j][x] != want[x] {
++						t.Fatalf("%s n=%d dst=%d mismatch at %d", name, n, j, x)
++					}
++				}
++			}
++		}
++		run("ssse3-2", 2, func(dsts *[4]*byte) {
++			fecSum2SSSE3(dsts, n, &srcPtrs[0], len(srcs), &coef[0], fecNibbles)
++		})
++		run("ssse3-4", 4, func(dsts *[4]*byte) {
++			fecSum4SSSE3(dsts, n, &srcPtrs[0], len(srcs), &coef[0], fecNibbles)
++		})
++		run("gfni128-2", 2, func(dsts *[4]*byte) {
++			fecSum2GFNI128(dsts, n, &srcPtrs[0], len(srcs), &coef[0], fecAffine)
++		})
++		run("gfni128-4", 4, func(dsts *[4]*byte) {
++			fecSum4GFNI128(dsts, n, &srcPtrs[0], len(srcs), &coef[0], fecAffine)
++		})
++	}
++}
+diff --git a/transport/hysteria/tsubasa/fec_extra_arm64_test.go b/transport/hysteria/tsubasa/fec_extra_arm64_test.go
+new file mode 100644
+index 0000000..134a131
+--- /dev/null
++++ b/transport/hysteria/tsubasa/fec_extra_arm64_test.go
+@@ -0,0 +1,60 @@
++//go:build arm64 && !purego
++
++package tsubasa
++
++import (
++	"math/rand"
++	"testing"
++)
++
++func TestExtraArm64SumKernels(t *testing.T) {
++	rng := rand.New(rand.NewSource(9))
++	for _, n := range []int{64, 128, 129, 256, 1400} {
++		srcs := make([][]byte, 3)
++		for i := range srcs {
++			srcs[i] = make([]byte, n)
++			rng.Read(srcs[i])
++		}
++		coef1 := make([]byte, len(srcs))
++		coef2 := make([]byte, len(srcs))
++		for i := range srcs {
++			coef1[i] = byte(1 + rng.Intn(255))
++			coef2[i] = byte(1 + rng.Intn(255))
++		}
++		run1 := func(name string, call func(dst *byte, srcs *[]byte, coefs *byte, k, n int)) {
++			dst := make([]byte, n)
++			call(&dst[0], &srcs[0], &coef1[0], len(srcs), n)
++			for x := 0; x < n; x++ {
++				want := byte(0)
++				for i := range srcs {
++					want ^= gfMulTable[coef1[i]][srcs[i][x]]
++				}
++				if dst[x] != want {
++					t.Fatalf("%s n=%d mismatch at %d", name, n, x)
++				}
++			}
++		}
++		if n >= 128 {
++			run1("sum1", fecSum1)
++			run1("sum1NEON", fecSum1NEON)
++		}
++		if n >= 64 {
++			check2 := func(name string, call func(dst1, dst2 *byte, srcs *[]byte, coefs1, coefs2 *byte, k, n int)) {
++				dst1, dst2 := make([]byte, n), make([]byte, n)
++				call(&dst1[0], &dst2[0], &srcs[0], &coef1[0], &coef2[0], len(srcs), n)
++				for x := 0; x < n; x++ {
++					w1, w2 := byte(0), byte(0)
++					for i := range srcs {
++						w1 ^= gfMulTable[coef1[i]][srcs[i][x]]
++						w2 ^= gfMulTable[coef2[i]][srcs[i][x]]
++					}
++					if dst1[x] != w1 || dst2[x] != w2 {
++						t.Fatalf("%s n=%d mismatch at %d", name, n, x)
++					}
++				}
++			}
++			check2("sum2", fecSum2)
++			check2("sum2NEON", fecSum2NEON)
++		}
++	}
++}
+diff --git a/transport/hysteria/tsubasa/fec_kernel_amd64.go b/transport/hysteria/tsubasa/fec_kernel_amd64.go
+index edc3215..fb74dd6 100644
+--- a/transport/hysteria/tsubasa/fec_kernel_amd64.go
++++ b/transport/hysteria/tsubasa/fec_kernel_amd64.go
+@@ -66,6 +66,18 @@ func fecSum2AVX2(dsts *[4]*byte, n int, srcs **byte, k int, coef *byte, tab *[25
+ //go:noescape
+ func fecSum4AVX2(dsts *[4]*byte, n int, srcs **byte, k int, coef *byte, tab *[256][32]byte)
+ 
++//go:noescape
++func fecSum2SSSE3(dsts *[4]*byte, n int, srcs **byte, k int, coef *byte, tab *[256][32]byte)
++
++//go:noescape
++func fecSum4SSSE3(dsts *[4]*byte, n int, srcs **byte, k int, coef *byte, tab *[256][32]byte)
++
++//go:noescape
++func fecSum2GFNI128(dsts *[4]*byte, n int, srcs **byte, k int, coef *byte, tab *[256]uint64)
++
++//go:noescape
++func fecSum4GFNI128(dsts *[4]*byte, n int, srcs **byte, k int, coef *byte, tab *[256]uint64)
++
+ // fecAffine[c] is the 8x8 GF(2) matrix for multiplying by c under primitive
+ // polynomial 0x11D as consumed by GF2P8AFFINEQB.
+ var fecAffine = func() *[256]uint64 {
+@@ -99,7 +111,7 @@ func fecSumRuns(dsts, srcs, coeffs [][]byte, l int) {
+ 	if fecBestKernel == nil || fecBestKernel.group == 0 {
+ 		panic("tsubasa: no fec sum kernel")
+ 	}
+-	if fecBestKernel.block == 32 {
++	if fecBestKernel.block != 1 {
+ 		fecSumRuns256(dsts, srcs, coeffs, l)
+ 		return
+ 	}
+@@ -138,7 +150,7 @@ func fecSumRuns256(dsts, srcs, coeffs [][]byte, l int) {
+ 			d[1] ^= gfMulTable[c][byte(l)]
+ 		}
+ 	}
+-	if len(dsts) == 1 || len(srcs) < 3 || n < 32 {
++	if len(dsts) == 1 || len(srcs) < 3 || n < fecBestKernel.block {
+ 		for j, d := range dsts {
+ 			c := byte(0)
+ 			for i, s := range srcs {
+@@ -177,15 +189,31 @@ func fecSumRuns256(dsts, srcs, coeffs [][]byte, l int) {
+ 			src = append(src, src[0])
+ 		}
+ 		s, c := &src[0], &coef[0]
+-		switch gfni, four := fecBestKernel.name == "gfni", len(dsts) == 4; {
+-		case gfni && four:
+-			fecSum4GFNI(&to, n, s, k, c, fecAffine)
+-		case gfni:
+-			fecSum2GFNI(&to, n, s, k, c, fecAffine)
+-		case four:
+-			fecSum4AVX2(&to, n, s, k, c, fecNibbles)
+-		default:
+-			fecSum2AVX2(&to, n, s, k, c, fecNibbles)
++		switch four := len(dsts) == 4; fecBestKernel.name {
++		case "gfni":
++			if four {
++				fecSum4GFNI(&to, n, s, k, c, fecAffine)
++			} else {
++				fecSum2GFNI(&to, n, s, k, c, fecAffine)
++			}
++		case "avx2":
++			if four {
++				fecSum4AVX2(&to, n, s, k, c, fecNibbles)
++			} else {
++				fecSum2AVX2(&to, n, s, k, c, fecNibbles)
++			}
++		case "gfni128":
++			if four {
++				fecSum4GFNI128(&to, n, s, k, c, fecAffine)
++			} else {
++				fecSum2GFNI128(&to, n, s, k, c, fecAffine)
++			}
++		case "ssse3":
++			if four {
++				fecSum4SSSE3(&to, n, s, k, c, fecNibbles)
++			} else {
++				fecSum2SSSE3(&to, n, s, k, c, fecNibbles)
++			}
+ 		}
+ 	}
+ 	for i := range src {
+@@ -242,6 +270,20 @@ var fecKernels = func() []fecKernel {
+ 			},
+ 			group: 4,
+ 		},
++		{
++			name:   "gfni128",
++			block:  16,
++			tail:   true,
++			usable: cpu.X86.HasSSSE3 && gfni,
++			why:    "no GFNI",
++			mulAdd: func(dst, src []byte, c byte) {
++				fecMulAddSSSE3(&fecNibbles[c], &dst[0], &src[0], len(dst))
++			},
++			mul: func(dst, src []byte, c byte) {
++				fecMulSSSE3(&fecNibbles[c], &dst[0], &src[0], len(dst))
++			},
++			group: 4,
++		},
+ 		{
+ 			name:   "ssse3",
+ 			block:  16,
+@@ -254,6 +296,7 @@ var fecKernels = func() []fecKernel {
+ 			mul: func(dst, src []byte, c byte) {
+ 				fecMulSSSE3(&fecNibbles[c], &dst[0], &src[0], len(dst))
+ 			},
++			group: 4,
+ 		},
+ 	}
+ }()
+diff --git a/transport/hysteria/tsubasa/fec_kernel_arm64.go b/transport/hysteria/tsubasa/fec_kernel_arm64.go
+index ad80934..4b581d8 100644
+--- a/transport/hysteria/tsubasa/fec_kernel_arm64.go
++++ b/transport/hysteria/tsubasa/fec_kernel_arm64.go
+@@ -2,7 +2,15 @@
+ 
+ package tsubasa
+ 
+-import "golang.org/x/sys/cpu"
++import (
++	"bytes"
++	"encoding/binary"
++	"math"
++	"sync"
++	"time"
++
++	"golang.org/x/sys/cpu"
++)
+ 
+ //go:noescape
+ func fecMulAddEOR3(tab *[32]byte, dst, src *byte, n int)
+@@ -19,6 +27,18 @@ func fecMulAdd1to2NEON(dst0, dst1, src *byte, n int, tab0, tab1 *[32]byte)
+ //go:noescape
+ func fecMulAdd1to2EOR3(dst0, dst1, src *byte, n int, tab0, tab1 *[32]byte)
+ 
++//go:noescape
++func fecSum1(dst *byte, srcs *[]byte, coefs *byte, k, n int)
++
++//go:noescape
++func fecSum2(dst1, dst2 *byte, srcs *[]byte, coefs1, coefs2 *byte, k, n int)
++
++//go:noescape
++func fecSum1NEON(dst *byte, srcs *[]byte, coefs *byte, k, n int)
++
++//go:noescape
++func fecSum2NEON(dst1, dst2 *byte, srcs *[]byte, coefs1, coefs2 *byte, k, n int)
++
+ var fecKernels = []fecKernel{
+ 	{
+ 		name:   "neon-eor3",
+@@ -32,7 +52,7 @@ var fecKernels = []fecKernel{
+ 		mul: func(dst, src []byte, c byte) {
+ 			fecMulNEON(&fecNibbles[c], &dst[0], &src[0], len(dst))
+ 		},
+-		group: 2,
++		group: 4,
+ 	},
+ 	{
+ 		name:   "neon",
+@@ -45,73 +65,167 @@ var fecKernels = []fecKernel{
+ 		mul: func(dst, src []byte, c byte) {
+ 			fecMulNEON(&fecNibbles[c], &dst[0], &src[0], len(dst))
+ 		},
+-		group: 2,
++		group: 4,
+ 	},
+ }
+ 
++var fecArmFew = 5
++
++func init() {
++	for _, k := range fecKernels {
++		if k.usable {
++			fecArmFew = fecArmCalibrate(&k)
++			return
++		}
++	}
++}
++
++func fecArmCalibrate(pmull *fecKernel) int {
++	const (
++		few  = 5
++		many = 32
++		size = 1400
++	)
++	room := bytes.Repeat([]byte{1}, many*size)
++	src := make([][]byte, many)
++	for i := range src {
++		src[i] = room[i*size : (i+1)*size]
++	}
++	E := size + fecSymLenHdr
++	table := *pmull
++	table.name = "table"
++	table.group = 0
++	timeIt := func(kern *fecKernel, k int) time.Duration {
++		old := fecBestKernel
++		fecBestKernel = kern
++		least := time.Hour
++		for i := 0; i < 5; i++ {
++			start := time.Now()
++			encodeFecRepairs(0, 0, 2, src[:k], E)
++			if d := time.Since(start); d < least {
++				least = d
++			}
++		}
++		fecBestKernel = old
++		return least
++	}
++	aFew := timeIt(pmull, few)
++	aMany := timeIt(pmull, many)
++	bFew := timeIt(&table, few)
++	bMany := timeIt(&table, many)
++	gain := (aMany - aFew) - (bMany - bFew)
++	if gain <= 0 {
++		return math.MaxInt
++	}
++	return max(few, few+1+int((bFew-aFew)*time.Duration(many-few)/gain))
++}
++
++type fecSumRoom struct {
++	src  [][]byte
++	coef [4][]byte
++}
++
++var fecSumPool = sync.Pool{New: func() any { return new(fecSumRoom) }}
++
++func fecAdded(b []byte) byte {
++	x := uint64(0)
++	for ; len(b) >= 8; b = b[8:] {
++		x ^= binary.NativeEndian.Uint64(b)
++	}
++	x ^= x >> 32
++	x ^= x >> 16
++	x ^= x >> 8
++	for _, c := range b {
++		x ^= uint64(c)
++	}
++	return byte(x)
++}
++
+ func fecSumRuns(dsts, srcs, coeffs [][]byte, l int) {
+-	n, at := len(dsts[0]), 0
++	n, at, k := len(dsts[0]), 0, len(srcs)
+ 	if l > 0 {
+-		n, at = l, fecSymLenHdr
++		n, at, k = l, fecSymLenHdr, 0
++		for _, s := range srcs {
++			if len(s) == l {
++				k++
++			}
++		}
+ 	}
+-	if n <= 0 {
++	if n <= 0 || k == 0 {
+ 		return
+ 	}
+-	length := func(d []byte, c byte) {
+-		if l > 0 {
+-			d[0] ^= gfMulTable[c][byte(l>>8)]
+-			d[1] ^= gfMulTable[c][byte(l)]
++	if k < len(srcs) {
++		room := fecSumPool.Get().(*fecSumRoom)
++		defer fecSumPool.Put(room)
++		src := room.src[:0]
++		for j := range dsts {
++			room.coef[j] = room.coef[j][:0]
+ 		}
++		for i, s := range srcs {
++			if l > 0 && len(s) != l {
++				continue
++			}
++			if len(s) == 0 {
++				continue
++			}
++			src = append(src, s)
++			for j := range dsts {
++				room.coef[j] = append(room.coef[j], coeffs[j][i])
++			}
++		}
++		defer clear(src)
++		room.src, srcs, coeffs = src, src, room.coef[:]
++		k = len(srcs)
+ 	}
+-	if len(dsts) != 2 || n < 16 {
++	if l > 0 {
+ 		for j, d := range dsts {
+-			c := byte(0)
+-			for i, s := range srcs {
+-				if (l > 0 && len(s) != l) || len(s) == 0 {
+-					continue
+-				}
+-				c ^= coeffs[j][i]
+-				gfAddMul(d[at:at+n], s[:n], coeffs[j][i])
+-			}
+-			length(d, c)
++			c := fecAdded(coeffs[j][:k])
++			d[0] ^= gfMulTable[c][byte(l>>8)]
++			d[1] ^= gfMulTable[c][byte(l)]
+ 		}
++	}
++	if k >= fecArmFew && ((len(dsts) == 1 && n >= 128) || (len(dsts) > 1 && n >= 64)) {
++		fecSumPMULL(dsts, srcs, coeffs, at, n)
+ 		return
+ 	}
+-	d0, d1 := dsts[0][at:at+n], dsts[1][at:at+n]
+-	vn := n &^ 15
+-	useEOR3 := fecBestKernel != nil && fecBestKernel.name == "neon-eor3"
+-	var all0, all1 byte
+-	for i, s := range srcs {
+-		if (l > 0 && len(s) != l) || len(s) == 0 {
+-			continue
++	for j, d := range dsts {
++		for i, s := range srcs {
++			if l > 0 && len(s) != l {
++				continue
++			}
++			if len(s) == 0 {
++				continue
++			}
++			gfAddMul(d[at:at+n], s[:n], coeffs[j][i])
+ 		}
+-		c0, c1 := coeffs[0][i], coeffs[1][i]
+-		all0 ^= c0
+-		all1 ^= c1
+-		switch {
+-		case c0 == 0:
+-			gfAddMul(d1, s[:n], c1)
+-		case c1 == 0:
+-			gfAddMul(d0, s[:n], c0)
+-		case c0 == 1 || c1 == 1:
+-			gfAddMul(d0, s[:n], c0)
+-			gfAddMul(d1, s[:n], c1)
+-		default:
+-			if useEOR3 {
+-				fecMulAdd1to2EOR3(&d0[0], &d1[0], &s[0], vn, &fecNibbles[c0], &fecNibbles[c1])
+-			} else {
+-				fecMulAdd1to2NEON(&d0[0], &d1[0], &s[0], vn, &fecNibbles[c0], &fecNibbles[c1])
++	}
++}
++
++func fecSumPMULL(dsts, srcs, coeffs [][]byte, at, n int) {
++	one, two := fecSum1, fecSum2
++	if fecBestKernel != nil && fecBestKernel.name == "neon" {
++		one, two = fecSum1NEON, fecSum2NEON
++	}
++	for i, runs := 0, (len(srcs)+31)/32; runs > 0; runs-- {
++		k := (len(srcs) - i + runs - 1) / runs
++		for d, c := dsts, coeffs; len(d) > 0; {
++			r, step := 1, 128
++			if len(d) > 1 {
++				r, step = 2, 64
+ 			}
+-			if vn < n {
+-				r0, r1 := &gfMulTable[c0], &gfMulTable[c1]
+-				for x := vn; x < n; x++ {
+-					b := s[x]
+-					d0[x] ^= r0[b]
+-					d1[x] ^= r1[b]
++			if whole := (n + step - 1) &^ (step - 1); k < fecArmFew || n < step || 3*whole > 4*n {
++				for j := 0; j < r; j++ {
++					for x, s := range srcs[i : i+k] {
++						gfAddMul(d[j][at:at+n], s[:n], c[j][i+x])
++					}
+ 				}
++			} else if r == 2 {
++				two(&d[0][at], &d[1][at], &srcs[i], &c[0][i], &c[1][i], k, n)
++			} else {
++				one(&d[0][at], &srcs[i], &c[0][i], k, n)
+ 			}
++			d, c = d[r:], c[r:]
+ 		}
++		i += k
+ 	}
+-	length(dsts[0], all0)
+-	length(dsts[1], all1)
+ }
+diff --git a/transport/hysteria/tsubasa/fec_sum128_amd64.s b/transport/hysteria/tsubasa/fec_sum128_amd64.s
+new file mode 100644
+index 0000000..36f2aa7
+--- /dev/null
++++ b/transport/hysteria/tsubasa/fec_sum128_amd64.s
+@@ -0,0 +1,931 @@
++// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
++// Code generated from tsubasa 313.70 gen_sum256.go; DO NOT EDIT.
++
++//go:build amd64 && !purego
++
++#include "textflag.h"
++
++// Pure 128-bit SSSE3 kernels (no AVX/VEX), over n bytes, 16 at least.
++// What is past the last whole 16 bytes is the last 16 with the others masked out.
++DATA fecLast16<>+0(SB)/8, $0
++DATA fecLast16<>+8(SB)/8, $0
++DATA fecLast16<>+16(SB)/8, $-1
++DATA fecLast16<>+24(SB)/8, $-1
++GLOBL fecLast16<>(SB), RODATA|NOPTR, $32
++
++// func fecSum2SSSE3(dsts *[4]*byte, n int, srcs **byte, k int, coef *byte, tab *[256][32]byte)
++TEXT ·fecSum2SSSE3(SB), NOSPLIT, $0-48
++	MOVQ dsts+0(FP), BX
++	MOVQ 0(BX), DI
++	MOVQ 8(BX), R11
++	MOVQ n+8(FP), DX
++	MOVQ srcs+16(FP), SI
++	MOVQ k+24(FP), R10
++	MOVQ coef+32(FP), R9
++	MOVQ tab+40(FP), AX
++	XORL R8, R8
++	MOVQ $0x0f0f0f0f0f0f0f0f, CX
++	MOVQ CX, X15
++	PUNPCKLQDQ X15, X15
++fecSum2SSSE3_4:
++	CMPQ DX, $64
++	JB   fecSum2SSSE3_4end
++	PXOR X0, X0
++	PXOR X1, X1
++	PXOR X2, X2
++	PXOR X3, X3
++	PXOR X4, X4
++	PXOR X5, X5
++	PXOR X6, X6
++	PXOR X7, X7
++	MOVQ SI, R14
++	MOVQ R9, R15
++	MOVQ R10, BX
++fecSum2SSSE3_4s:
++	MOVQ 64(R14), CX
++	PREFETCHT0 63(CX)(R8*1)
++	MOVBQZX 0(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X8
++	MOVOU 16(AX)(CX*1), X9
++	MOVBQZX 1(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X10
++	MOVOU 16(AX)(CX*1), X11
++	MOVQ (R14), CX
++	ADDQ R8, CX
++	ADDQ $8, R14
++	MOVOU 0(CX), X12
++	MOVO X12, X13
++	PSRLQ $4, X13
++	PAND X15, X12
++	PAND X15, X13
++	MOVO X8, X14
++	PSHUFB X12, X14
++	PXOR X14, X0
++	MOVO X9, X14
++	PSHUFB X13, X14
++	PXOR X14, X0
++	MOVO X10, X14
++	PSHUFB X12, X14
++	PXOR X14, X4
++	MOVO X11, X14
++	PSHUFB X13, X14
++	PXOR X14, X4
++	MOVOU 16(CX), X12
++	MOVO X12, X13
++	PSRLQ $4, X13
++	PAND X15, X12
++	PAND X15, X13
++	MOVO X8, X14
++	PSHUFB X12, X14
++	PXOR X14, X1
++	MOVO X9, X14
++	PSHUFB X13, X14
++	PXOR X14, X1
++	MOVO X10, X14
++	PSHUFB X12, X14
++	PXOR X14, X5
++	MOVO X11, X14
++	PSHUFB X13, X14
++	PXOR X14, X5
++	MOVOU 32(CX), X12
++	MOVO X12, X13
++	PSRLQ $4, X13
++	PAND X15, X12
++	PAND X15, X13
++	MOVO X8, X14
++	PSHUFB X12, X14
++	PXOR X14, X2
++	MOVO X9, X14
++	PSHUFB X13, X14
++	PXOR X14, X2
++	MOVO X10, X14
++	PSHUFB X12, X14
++	PXOR X14, X6
++	MOVO X11, X14
++	PSHUFB X13, X14
++	PXOR X14, X6
++	MOVOU 48(CX), X12
++	MOVO X12, X13
++	PSRLQ $4, X13
++	PAND X15, X12
++	PAND X15, X13
++	PSHUFB X12, X8
++	PXOR X8, X3
++	PSHUFB X13, X9
++	PXOR X9, X3
++	PSHUFB X12, X10
++	PXOR X10, X7
++	PSHUFB X13, X11
++	PXOR X11, X7
++	ADDQ $4, R15
++	DECQ BX
++	JNZ  fecSum2SSSE3_4s
++	MOVOU 0(DI)(R8*1), X14
++	PXOR X14, X0
++	MOVOU X0, 0(DI)(R8*1)
++	MOVOU 16(DI)(R8*1), X14
++	PXOR X14, X1
++	MOVOU X1, 16(DI)(R8*1)
++	MOVOU 32(DI)(R8*1), X14
++	PXOR X14, X2
++	MOVOU X2, 32(DI)(R8*1)
++	MOVOU 48(DI)(R8*1), X14
++	PXOR X14, X3
++	MOVOU X3, 48(DI)(R8*1)
++	MOVOU 0(R11)(R8*1), X14
++	PXOR X14, X4
++	MOVOU X4, 0(R11)(R8*1)
++	MOVOU 16(R11)(R8*1), X14
++	PXOR X14, X5
++	MOVOU X5, 16(R11)(R8*1)
++	MOVOU 32(R11)(R8*1), X14
++	PXOR X14, X6
++	MOVOU X6, 32(R11)(R8*1)
++	MOVOU 48(R11)(R8*1), X14
++	PXOR X14, X7
++	MOVOU X7, 48(R11)(R8*1)
++	ADDQ $64, R8
++	SUBQ $64, DX
++	JMP  fecSum2SSSE3_4
++fecSum2SSSE3_4end:
++fecSum2SSSE3_1:
++	CMPQ DX, $16
++	JB   fecSum2SSSE3_1end
++	PXOR X0, X0
++	PXOR X1, X1
++	MOVQ SI, R14
++	MOVQ R9, R15
++	MOVQ R10, BX
++fecSum2SSSE3_1s:
++	MOVQ 64(R14), CX
++	PREFETCHT0 15(CX)(R8*1)
++	MOVQ (R14), CX
++	ADDQ R8, CX
++	ADDQ $8, R14
++	MOVOU 0(CX), X8
++	MOVO X8, X9
++	PSRLQ $4, X9
++	PAND X15, X8
++	PAND X15, X9
++	MOVBQZX 0(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X12
++	PSHUFB X8, X12
++	PXOR X12, X0
++	MOVOU 16(AX)(CX*1), X13
++	PSHUFB X9, X13
++	PXOR X13, X0
++	MOVBQZX 1(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X12
++	PSHUFB X8, X12
++	PXOR X12, X1
++	MOVOU 16(AX)(CX*1), X13
++	PSHUFB X9, X13
++	PXOR X13, X1
++	ADDQ $4, R15
++	DECQ BX
++	JNZ  fecSum2SSSE3_1s
++	MOVOU 0(DI)(R8*1), X14
++	PXOR X14, X0
++	MOVOU X0, 0(DI)(R8*1)
++	MOVOU 0(R11)(R8*1), X14
++	PXOR X14, X1
++	MOVOU X1, 0(R11)(R8*1)
++	ADDQ $16, R8
++	SUBQ $16, DX
++	JMP  fecSum2SSSE3_1
++fecSum2SSSE3_1end:
++	TESTQ DX, DX
++	JZ   fecSum2SSSE3done
++	LEAQ -16(R8)(DX*1), R8
++	PXOR X0, X0
++	PXOR X1, X1
++	MOVQ SI, R14
++	MOVQ R9, R15
++	MOVQ R10, BX
++fecSum2SSSE3_t:
++	MOVQ 64(R14), CX
++	PREFETCHT0 15(CX)(R8*1)
++	MOVQ (R14), CX
++	ADDQ R8, CX
++	ADDQ $8, R14
++	MOVOU 0(CX), X8
++	MOVO X8, X9
++	PSRLQ $4, X9
++	PAND X15, X8
++	PAND X15, X9
++	MOVBQZX 0(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X12
++	PSHUFB X8, X12
++	PXOR X12, X0
++	MOVOU 16(AX)(CX*1), X13
++	PSHUFB X9, X13
++	PXOR X13, X0
++	MOVBQZX 1(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X12
++	PSHUFB X8, X12
++	PXOR X12, X1
++	MOVOU 16(AX)(CX*1), X13
++	PSHUFB X9, X13
++	PXOR X13, X1
++	ADDQ $4, R15
++	DECQ BX
++	JNZ  fecSum2SSSE3_t
++	LEAQ fecLast16<>(SB), CX
++	MOVOU (CX)(DX*1), X13
++	PAND X13, X0
++	MOVOU 0(DI)(R8*1), X14
++	PXOR X14, X0
++	MOVOU X0, 0(DI)(R8*1)
++	PAND X13, X1
++	MOVOU 0(R11)(R8*1), X14
++	PXOR X14, X1
++	MOVOU X1, 0(R11)(R8*1)
++fecSum2SSSE3done:
++	RET
++
++// func fecSum4SSSE3(dsts *[4]*byte, n int, srcs **byte, k int, coef *byte, tab *[256][32]byte)
++TEXT ·fecSum4SSSE3(SB), NOSPLIT, $0-48
++	MOVQ dsts+0(FP), BX
++	MOVQ 0(BX), DI
++	MOVQ 8(BX), R11
++	MOVQ 16(BX), R12
++	MOVQ 24(BX), R13
++	MOVQ n+8(FP), DX
++	MOVQ srcs+16(FP), SI
++	MOVQ k+24(FP), R10
++	MOVQ coef+32(FP), R9
++	MOVQ tab+40(FP), AX
++	XORL R8, R8
++	MOVQ $0x0f0f0f0f0f0f0f0f, CX
++	MOVQ CX, X15
++	PUNPCKLQDQ X15, X15
++fecSum4SSSE3_2:
++	CMPQ DX, $32
++	JB   fecSum4SSSE3_2end
++	PXOR X0, X0
++	PXOR X1, X1
++	PXOR X2, X2
++	PXOR X3, X3
++	PXOR X4, X4
++	PXOR X5, X5
++	PXOR X6, X6
++	PXOR X7, X7
++	MOVQ SI, R14
++	MOVQ R9, R15
++	MOVQ R10, BX
++fecSum4SSSE3_2s:
++	MOVQ 64(R14), CX
++	PREFETCHT0 31(CX)(R8*1)
++	MOVQ (R14), CX
++	ADDQ R8, CX
++	ADDQ $8, R14
++	MOVOU 0(CX), X8
++	MOVO X8, X9
++	PSRLQ $4, X9
++	PAND X15, X8
++	PAND X15, X9
++	MOVOU 16(CX), X10
++	MOVO X10, X11
++	PSRLQ $4, X11
++	PAND X15, X10
++	PAND X15, X11
++	MOVBQZX 0(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X12
++	MOVO X12, X14
++	PSHUFB X8, X14
++	PXOR X14, X0
++	PSHUFB X10, X12
++	PXOR X12, X1
++	MOVOU 16(AX)(CX*1), X13
++	MOVO X13, X14
++	PSHUFB X9, X14
++	PXOR X14, X0
++	PSHUFB X11, X13
++	PXOR X13, X1
++	MOVBQZX 1(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X12
++	MOVO X12, X14
++	PSHUFB X8, X14
++	PXOR X14, X2
++	PSHUFB X10, X12
++	PXOR X12, X3
++	MOVOU 16(AX)(CX*1), X13
++	MOVO X13, X14
++	PSHUFB X9, X14
++	PXOR X14, X2
++	PSHUFB X11, X13
++	PXOR X13, X3
++	MOVBQZX 2(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X12
++	MOVO X12, X14
++	PSHUFB X8, X14
++	PXOR X14, X4
++	PSHUFB X10, X12
++	PXOR X12, X5
++	MOVOU 16(AX)(CX*1), X13
++	MOVO X13, X14
++	PSHUFB X9, X14
++	PXOR X14, X4
++	PSHUFB X11, X13
++	PXOR X13, X5
++	MOVBQZX 3(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X12
++	MOVO X12, X14
++	PSHUFB X8, X14
++	PXOR X14, X6
++	PSHUFB X10, X12
++	PXOR X12, X7
++	MOVOU 16(AX)(CX*1), X13
++	MOVO X13, X14
++	PSHUFB X9, X14
++	PXOR X14, X6
++	PSHUFB X11, X13
++	PXOR X13, X7
++	ADDQ $4, R15
++	DECQ BX
++	JNZ  fecSum4SSSE3_2s
++	MOVOU 0(DI)(R8*1), X14
++	PXOR X14, X0
++	MOVOU X0, 0(DI)(R8*1)
++	MOVOU 16(DI)(R8*1), X14
++	PXOR X14, X1
++	MOVOU X1, 16(DI)(R8*1)
++	MOVOU 0(R11)(R8*1), X14
++	PXOR X14, X2
++	MOVOU X2, 0(R11)(R8*1)
++	MOVOU 16(R11)(R8*1), X14
++	PXOR X14, X3
++	MOVOU X3, 16(R11)(R8*1)
++	MOVOU 0(R12)(R8*1), X14
++	PXOR X14, X4
++	MOVOU X4, 0(R12)(R8*1)
++	MOVOU 16(R12)(R8*1), X14
++	PXOR X14, X5
++	MOVOU X5, 16(R12)(R8*1)
++	MOVOU 0(R13)(R8*1), X14
++	PXOR X14, X6
++	MOVOU X6, 0(R13)(R8*1)
++	MOVOU 16(R13)(R8*1), X14
++	PXOR X14, X7
++	MOVOU X7, 16(R13)(R8*1)
++	ADDQ $32, R8
++	SUBQ $32, DX
++	JMP  fecSum4SSSE3_2
++fecSum4SSSE3_2end:
++fecSum4SSSE3_1:
++	CMPQ DX, $16
++	JB   fecSum4SSSE3_1end
++	PXOR X0, X0
++	PXOR X1, X1
++	PXOR X2, X2
++	PXOR X3, X3
++	MOVQ SI, R14
++	MOVQ R9, R15
++	MOVQ R10, BX
++fecSum4SSSE3_1s:
++	MOVQ 64(R14), CX
++	PREFETCHT0 15(CX)(R8*1)
++	MOVQ (R14), CX
++	ADDQ R8, CX
++	ADDQ $8, R14
++	MOVOU 0(CX), X8
++	MOVO X8, X9
++	PSRLQ $4, X9
++	PAND X15, X8
++	PAND X15, X9
++	MOVBQZX 0(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X12
++	PSHUFB X8, X12
++	PXOR X12, X0
++	MOVOU 16(AX)(CX*1), X13
++	PSHUFB X9, X13
++	PXOR X13, X0
++	MOVBQZX 1(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X12
++	PSHUFB X8, X12
++	PXOR X12, X1
++	MOVOU 16(AX)(CX*1), X13
++	PSHUFB X9, X13
++	PXOR X13, X1
++	MOVBQZX 2(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X12
++	PSHUFB X8, X12
++	PXOR X12, X2
++	MOVOU 16(AX)(CX*1), X13
++	PSHUFB X9, X13
++	PXOR X13, X2
++	MOVBQZX 3(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X12
++	PSHUFB X8, X12
++	PXOR X12, X3
++	MOVOU 16(AX)(CX*1), X13
++	PSHUFB X9, X13
++	PXOR X13, X3
++	ADDQ $4, R15
++	DECQ BX
++	JNZ  fecSum4SSSE3_1s
++	MOVOU 0(DI)(R8*1), X14
++	PXOR X14, X0
++	MOVOU X0, 0(DI)(R8*1)
++	MOVOU 0(R11)(R8*1), X14
++	PXOR X14, X1
++	MOVOU X1, 0(R11)(R8*1)
++	MOVOU 0(R12)(R8*1), X14
++	PXOR X14, X2
++	MOVOU X2, 0(R12)(R8*1)
++	MOVOU 0(R13)(R8*1), X14
++	PXOR X14, X3
++	MOVOU X3, 0(R13)(R8*1)
++	ADDQ $16, R8
++	SUBQ $16, DX
++	JMP  fecSum4SSSE3_1
++fecSum4SSSE3_1end:
++	TESTQ DX, DX
++	JZ   fecSum4SSSE3done
++	LEAQ -16(R8)(DX*1), R8
++	PXOR X0, X0
++	PXOR X1, X1
++	PXOR X2, X2
++	PXOR X3, X3
++	MOVQ SI, R14
++	MOVQ R9, R15
++	MOVQ R10, BX
++fecSum4SSSE3_t:
++	MOVQ 64(R14), CX
++	PREFETCHT0 15(CX)(R8*1)
++	MOVQ (R14), CX
++	ADDQ R8, CX
++	ADDQ $8, R14
++	MOVOU 0(CX), X8
++	MOVO X8, X9
++	PSRLQ $4, X9
++	PAND X15, X8
++	PAND X15, X9
++	MOVBQZX 0(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X12
++	PSHUFB X8, X12
++	PXOR X12, X0
++	MOVOU 16(AX)(CX*1), X13
++	PSHUFB X9, X13
++	PXOR X13, X0
++	MOVBQZX 1(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X12
++	PSHUFB X8, X12
++	PXOR X12, X1
++	MOVOU 16(AX)(CX*1), X13
++	PSHUFB X9, X13
++	PXOR X13, X1
++	MOVBQZX 2(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X12
++	PSHUFB X8, X12
++	PXOR X12, X2
++	MOVOU 16(AX)(CX*1), X13
++	PSHUFB X9, X13
++	PXOR X13, X2
++	MOVBQZX 3(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X12
++	PSHUFB X8, X12
++	PXOR X12, X3
++	MOVOU 16(AX)(CX*1), X13
++	PSHUFB X9, X13
++	PXOR X13, X3
++	ADDQ $4, R15
++	DECQ BX
++	JNZ  fecSum4SSSE3_t
++	LEAQ fecLast16<>(SB), CX
++	MOVOU (CX)(DX*1), X13
++	PAND X13, X0
++	MOVOU 0(DI)(R8*1), X14
++	PXOR X14, X0
++	MOVOU X0, 0(DI)(R8*1)
++	PAND X13, X1
++	MOVOU 0(R11)(R8*1), X14
++	PXOR X14, X1
++	MOVOU X1, 0(R11)(R8*1)
++	PAND X13, X2
++	MOVOU 0(R12)(R8*1), X14
++	PXOR X14, X2
++	MOVOU X2, 0(R12)(R8*1)
++	PAND X13, X3
++	MOVOU 0(R13)(R8*1), X14
++	PXOR X14, X3
++	MOVOU X3, 0(R13)(R8*1)
++fecSum4SSSE3done:
++	RET
++
++// The same with GFNI, which small processors have without AVX. The assembler knows
++// GF2P8AFFINEQB only as AVX has it.
++
++// func fecSum2GFNI128(dsts *[4]*byte, n int, srcs **byte, k int, coef *byte, tab *[256]uint64)
++TEXT ·fecSum2GFNI128(SB), NOSPLIT, $0-48
++	MOVQ dsts+0(FP), BX
++	MOVQ 0(BX), DI
++	MOVQ 8(BX), R11
++	MOVQ n+8(FP), DX
++	MOVQ srcs+16(FP), SI
++	MOVQ k+24(FP), R10
++	MOVQ coef+32(FP), R9
++	MOVQ tab+40(FP), AX
++	XORL R8, R8
++fecSum2GFNI128_4:
++	CMPQ DX, $64
++	JB   fecSum2GFNI128_4end
++	PXOR X0, X0
++	PXOR X1, X1
++	PXOR X2, X2
++	PXOR X3, X3
++	PXOR X4, X4
++	PXOR X5, X5
++	PXOR X6, X6
++	PXOR X7, X7
++	MOVQ SI, R14
++	MOVQ R9, R15
++	MOVQ R10, BX
++fecSum2GFNI128_4s:
++	MOVQ 64(R14), CX
++	PREFETCHT0 63(CX)(R8*1)
++	MOVQ (R14), CX
++	ADDQ R8, CX
++	ADDQ $8, R14
++	MOVOU 0(CX), X8
++	MOVOU 16(CX), X9
++	MOVOU 32(CX), X10
++	MOVOU 48(CX), X11
++	MOVBQZX 0(R15), CX
++	MOVQ (AX)(CX*8), X12
++	PUNPCKLQDQ X12, X12
++	MOVO X8, X13
++	BYTE $0x66; BYTE $0x45; BYTE $0x0F; BYTE $0x3A; BYTE $0xCE; BYTE $0xec; BYTE $0x00
++	PXOR X13, X0
++	MOVO X9, X13
++	BYTE $0x66; BYTE $0x45; BYTE $0x0F; BYTE $0x3A; BYTE $0xCE; BYTE $0xec; BYTE $0x00
++	PXOR X13, X1
++	MOVO X10, X13
++	BYTE $0x66; BYTE $0x45; BYTE $0x0F; BYTE $0x3A; BYTE $0xCE; BYTE $0xec; BYTE $0x00
++	PXOR X13, X2
++	MOVO X11, X13
++	BYTE $0x66; BYTE $0x45; BYTE $0x0F; BYTE $0x3A; BYTE $0xCE; BYTE $0xec; BYTE $0x00
++	PXOR X13, X3
++	MOVBQZX 1(R15), CX
++	MOVQ (AX)(CX*8), X12
++	PUNPCKLQDQ X12, X12
++	BYTE $0x66; BYTE $0x45; BYTE $0x0F; BYTE $0x3A; BYTE $0xCE; BYTE $0xc4; BYTE $0x00
++	PXOR X8, X4
++	BYTE $0x66; BYTE $0x45; BYTE $0x0F; BYTE $0x3A; BYTE $0xCE; BYTE $0xcc; BYTE $0x00
++	PXOR X9, X5
++	BYTE $0x66; BYTE $0x45; BYTE $0x0F; BYTE $0x3A; BYTE $0xCE; BYTE $0xd4; BYTE $0x00
++	PXOR X10, X6
++	BYTE $0x66; BYTE $0x45; BYTE $0x0F; BYTE $0x3A; BYTE $0xCE; BYTE $0xdc; BYTE $0x00
++	PXOR X11, X7
++	ADDQ $4, R15
++	DECQ BX
++	JNZ  fecSum2GFNI128_4s
++	MOVOU 0(DI)(R8*1), X14
++	PXOR X14, X0
++	MOVOU X0, 0(DI)(R8*1)
++	MOVOU 16(DI)(R8*1), X14
++	PXOR X14, X1
++	MOVOU X1, 16(DI)(R8*1)
++	MOVOU 32(DI)(R8*1), X14
++	PXOR X14, X2
++	MOVOU X2, 32(DI)(R8*1)
++	MOVOU 48(DI)(R8*1), X14
++	PXOR X14, X3
++	MOVOU X3, 48(DI)(R8*1)
++	MOVOU 0(R11)(R8*1), X14
++	PXOR X14, X4
++	MOVOU X4, 0(R11)(R8*1)
++	MOVOU 16(R11)(R8*1), X14
++	PXOR X14, X5
++	MOVOU X5, 16(R11)(R8*1)
++	MOVOU 32(R11)(R8*1), X14
++	PXOR X14, X6
++	MOVOU X6, 32(R11)(R8*1)
++	MOVOU 48(R11)(R8*1), X14
++	PXOR X14, X7
++	MOVOU X7, 48(R11)(R8*1)
++	ADDQ $64, R8
++	SUBQ $64, DX
++	JMP  fecSum2GFNI128_4
++fecSum2GFNI128_4end:
++fecSum2GFNI128_1:
++	CMPQ DX, $16
++	JB   fecSum2GFNI128_1end
++	PXOR X0, X0
++	PXOR X1, X1
++	MOVQ SI, R14
++	MOVQ R9, R15
++	MOVQ R10, BX
++fecSum2GFNI128_1s:
++	MOVQ 64(R14), CX
++	PREFETCHT0 15(CX)(R8*1)
++	MOVQ (R14), CX
++	ADDQ R8, CX
++	ADDQ $8, R14
++	MOVOU 0(CX), X8
++	MOVBQZX 0(R15), CX
++	MOVQ (AX)(CX*8), X12
++	PUNPCKLQDQ X12, X12
++	MOVO X8, X13
++	BYTE $0x66; BYTE $0x45; BYTE $0x0F; BYTE $0x3A; BYTE $0xCE; BYTE $0xec; BYTE $0x00
++	PXOR X13, X0
++	MOVBQZX 1(R15), CX
++	MOVQ (AX)(CX*8), X12
++	PUNPCKLQDQ X12, X12
++	BYTE $0x66; BYTE $0x45; BYTE $0x0F; BYTE $0x3A; BYTE $0xCE; BYTE $0xc4; BYTE $0x00
++	PXOR X8, X1
++	ADDQ $4, R15
++	DECQ BX
++	JNZ  fecSum2GFNI128_1s
++	MOVOU 0(DI)(R8*1), X14
++	PXOR X14, X0
++	MOVOU X0, 0(DI)(R8*1)
++	MOVOU 0(R11)(R8*1), X14
++	PXOR X14, X1
++	MOVOU X1, 0(R11)(R8*1)
++	ADDQ $16, R8
++	SUBQ $16, DX
++	JMP  fecSum2GFNI128_1
++fecSum2GFNI128_1end:
++	TESTQ DX, DX
++	JZ   fecSum2GFNI128done
++	LEAQ -16(R8)(DX*1), R8
++	PXOR X0, X0
++	PXOR X1, X1
++	MOVQ SI, R14
++	MOVQ R9, R15
++	MOVQ R10, BX
++fecSum2GFNI128_t:
++	MOVQ 64(R14), CX
++	PREFETCHT0 15(CX)(R8*1)
++	MOVQ (R14), CX
++	ADDQ R8, CX
++	ADDQ $8, R14
++	MOVOU 0(CX), X8
++	MOVBQZX 0(R15), CX
++	MOVQ (AX)(CX*8), X12
++	PUNPCKLQDQ X12, X12
++	MOVO X8, X13
++	BYTE $0x66; BYTE $0x45; BYTE $0x0F; BYTE $0x3A; BYTE $0xCE; BYTE $0xec; BYTE $0x00
++	PXOR X13, X0
++	MOVBQZX 1(R15), CX
++	MOVQ (AX)(CX*8), X12
++	PUNPCKLQDQ X12, X12
++	BYTE $0x66; BYTE $0x45; BYTE $0x0F; BYTE $0x3A; BYTE $0xCE; BYTE $0xc4; BYTE $0x00
++	PXOR X8, X1
++	ADDQ $4, R15
++	DECQ BX
++	JNZ  fecSum2GFNI128_t
++	LEAQ fecLast16<>(SB), CX
++	MOVOU (CX)(DX*1), X13
++	PAND X13, X0
++	MOVOU 0(DI)(R8*1), X14
++	PXOR X14, X0
++	MOVOU X0, 0(DI)(R8*1)
++	PAND X13, X1
++	MOVOU 0(R11)(R8*1), X14
++	PXOR X14, X1
++	MOVOU X1, 0(R11)(R8*1)
++fecSum2GFNI128done:
++	RET
++
++// func fecSum4GFNI128(dsts *[4]*byte, n int, srcs **byte, k int, coef *byte, tab *[256]uint64)
++TEXT ·fecSum4GFNI128(SB), NOSPLIT, $0-48
++	MOVQ dsts+0(FP), BX
++	MOVQ 0(BX), DI
++	MOVQ 8(BX), R11
++	MOVQ 16(BX), R12
++	MOVQ 24(BX), R13
++	MOVQ n+8(FP), DX
++	MOVQ srcs+16(FP), SI
++	MOVQ k+24(FP), R10
++	MOVQ coef+32(FP), R9
++	MOVQ tab+40(FP), AX
++	XORL R8, R8
++fecSum4GFNI128_2:
++	CMPQ DX, $32
++	JB   fecSum4GFNI128_2end
++	PXOR X0, X0
++	PXOR X1, X1
++	PXOR X2, X2
++	PXOR X3, X3
++	PXOR X4, X4
++	PXOR X5, X5
++	PXOR X6, X6
++	PXOR X7, X7
++	MOVQ SI, R14
++	MOVQ R9, R15
++	MOVQ R10, BX
++fecSum4GFNI128_2s:
++	MOVQ 64(R14), CX
++	PREFETCHT0 31(CX)(R8*1)
++	MOVQ (R14), CX
++	ADDQ R8, CX
++	ADDQ $8, R14
++	MOVOU 0(CX), X8
++	MOVOU 16(CX), X9
++	MOVBQZX 0(R15), CX
++	MOVQ (AX)(CX*8), X12
++	PUNPCKLQDQ X12, X12
++	MOVO X8, X13
++	BYTE $0x66; BYTE $0x45; BYTE $0x0F; BYTE $0x3A; BYTE $0xCE; BYTE $0xec; BYTE $0x00
++	PXOR X13, X0
++	MOVO X9, X13
++	BYTE $0x66; BYTE $0x45; BYTE $0x0F; BYTE $0x3A; BYTE $0xCE; BYTE $0xec; BYTE $0x00
++	PXOR X13, X1
++	MOVBQZX 1(R15), CX
++	MOVQ (AX)(CX*8), X12
++	PUNPCKLQDQ X12, X12
++	MOVO X8, X13
++	BYTE $0x66; BYTE $0x45; BYTE $0x0F; BYTE $0x3A; BYTE $0xCE; BYTE $0xec; BYTE $0x00
++	PXOR X13, X2
++	MOVO X9, X13
++	BYTE $0x66; BYTE $0x45; BYTE $0x0F; BYTE $0x3A; BYTE $0xCE; BYTE $0xec; BYTE $0x00
++	PXOR X13, X3
++	MOVBQZX 2(R15), CX
++	MOVQ (AX)(CX*8), X12
++	PUNPCKLQDQ X12, X12
++	MOVO X8, X13
++	BYTE $0x66; BYTE $0x45; BYTE $0x0F; BYTE $0x3A; BYTE $0xCE; BYTE $0xec; BYTE $0x00
++	PXOR X13, X4
++	MOVO X9, X13
++	BYTE $0x66; BYTE $0x45; BYTE $0x0F; BYTE $0x3A; BYTE $0xCE; BYTE $0xec; BYTE $0x00
++	PXOR X13, X5
++	MOVBQZX 3(R15), CX
++	MOVQ (AX)(CX*8), X12
++	PUNPCKLQDQ X12, X12
++	BYTE $0x66; BYTE $0x45; BYTE $0x0F; BYTE $0x3A; BYTE $0xCE; BYTE $0xc4; BYTE $0x00
++	PXOR X8, X6
++	BYTE $0x66; BYTE $0x45; BYTE $0x0F; BYTE $0x3A; BYTE $0xCE; BYTE $0xcc; BYTE $0x00
++	PXOR X9, X7
++	ADDQ $4, R15
++	DECQ BX
++	JNZ  fecSum4GFNI128_2s
++	MOVOU 0(DI)(R8*1), X14
++	PXOR X14, X0
++	MOVOU X0, 0(DI)(R8*1)
++	MOVOU 16(DI)(R8*1), X14
++	PXOR X14, X1
++	MOVOU X1, 16(DI)(R8*1)
++	MOVOU 0(R11)(R8*1), X14
++	PXOR X14, X2
++	MOVOU X2, 0(R11)(R8*1)
++	MOVOU 16(R11)(R8*1), X14
++	PXOR X14, X3
++	MOVOU X3, 16(R11)(R8*1)
++	MOVOU 0(R12)(R8*1), X14
++	PXOR X14, X4
++	MOVOU X4, 0(R12)(R8*1)
++	MOVOU 16(R12)(R8*1), X14
++	PXOR X14, X5
++	MOVOU X5, 16(R12)(R8*1)
++	MOVOU 0(R13)(R8*1), X14
++	PXOR X14, X6
++	MOVOU X6, 0(R13)(R8*1)
++	MOVOU 16(R13)(R8*1), X14
++	PXOR X14, X7
++	MOVOU X7, 16(R13)(R8*1)
++	ADDQ $32, R8
++	SUBQ $32, DX
++	JMP  fecSum4GFNI128_2
++fecSum4GFNI128_2end:
++fecSum4GFNI128_1:
++	CMPQ DX, $16
++	JB   fecSum4GFNI128_1end
++	PXOR X0, X0
++	PXOR X1, X1
++	PXOR X2, X2
++	PXOR X3, X3
++	MOVQ SI, R14
++	MOVQ R9, R15
++	MOVQ R10, BX
++fecSum4GFNI128_1s:
++	MOVQ 64(R14), CX
++	PREFETCHT0 15(CX)(R8*1)
++	MOVQ (R14), CX
++	ADDQ R8, CX
++	ADDQ $8, R14
++	MOVOU 0(CX), X8
++	MOVBQZX 0(R15), CX
++	MOVQ (AX)(CX*8), X12
++	PUNPCKLQDQ X12, X12
++	MOVO X8, X13
++	BYTE $0x66; BYTE $0x45; BYTE $0x0F; BYTE $0x3A; BYTE $0xCE; BYTE $0xec; BYTE $0x00
++	PXOR X13, X0
++	MOVBQZX 1(R15), CX
++	MOVQ (AX)(CX*8), X12
++	PUNPCKLQDQ X12, X12
++	MOVO X8, X13
++	BYTE $0x66; BYTE $0x45; BYTE $0x0F; BYTE $0x3A; BYTE $0xCE; BYTE $0xec; BYTE $0x00
++	PXOR X13, X1
++	MOVBQZX 2(R15), CX
++	MOVQ (AX)(CX*8), X12
++	PUNPCKLQDQ X12, X12
++	MOVO X8, X13
++	BYTE $0x66; BYTE $0x45; BYTE $0x0F; BYTE $0x3A; BYTE $0xCE; BYTE $0xec; BYTE $0x00
++	PXOR X13, X2
++	MOVBQZX 3(R15), CX
++	MOVQ (AX)(CX*8), X12
++	PUNPCKLQDQ X12, X12
++	BYTE $0x66; BYTE $0x45; BYTE $0x0F; BYTE $0x3A; BYTE $0xCE; BYTE $0xc4; BYTE $0x00
++	PXOR X8, X3
++	ADDQ $4, R15
++	DECQ BX
++	JNZ  fecSum4GFNI128_1s
++	MOVOU 0(DI)(R8*1), X14
++	PXOR X14, X0
++	MOVOU X0, 0(DI)(R8*1)
++	MOVOU 0(R11)(R8*1), X14
++	PXOR X14, X1
++	MOVOU X1, 0(R11)(R8*1)
++	MOVOU 0(R12)(R8*1), X14
++	PXOR X14, X2
++	MOVOU X2, 0(R12)(R8*1)
++	MOVOU 0(R13)(R8*1), X14
++	PXOR X14, X3
++	MOVOU X3, 0(R13)(R8*1)
++	ADDQ $16, R8
++	SUBQ $16, DX
++	JMP  fecSum4GFNI128_1
++fecSum4GFNI128_1end:
++	TESTQ DX, DX
++	JZ   fecSum4GFNI128done
++	LEAQ -16(R8)(DX*1), R8
++	PXOR X0, X0
++	PXOR X1, X1
++	PXOR X2, X2
++	PXOR X3, X3
++	MOVQ SI, R14
++	MOVQ R9, R15
++	MOVQ R10, BX
++fecSum4GFNI128_t:
++	MOVQ 64(R14), CX
++	PREFETCHT0 15(CX)(R8*1)
++	MOVQ (R14), CX
++	ADDQ R8, CX
++	ADDQ $8, R14
++	MOVOU 0(CX), X8
++	MOVBQZX 0(R15), CX
++	MOVQ (AX)(CX*8), X12
++	PUNPCKLQDQ X12, X12
++	MOVO X8, X13
++	BYTE $0x66; BYTE $0x45; BYTE $0x0F; BYTE $0x3A; BYTE $0xCE; BYTE $0xec; BYTE $0x00
++	PXOR X13, X0
++	MOVBQZX 1(R15), CX
++	MOVQ (AX)(CX*8), X12
++	PUNPCKLQDQ X12, X12
++	MOVO X8, X13
++	BYTE $0x66; BYTE $0x45; BYTE $0x0F; BYTE $0x3A; BYTE $0xCE; BYTE $0xec; BYTE $0x00
++	PXOR X13, X1
++	MOVBQZX 2(R15), CX
++	MOVQ (AX)(CX*8), X12
++	PUNPCKLQDQ X12, X12
++	MOVO X8, X13
++	BYTE $0x66; BYTE $0x45; BYTE $0x0F; BYTE $0x3A; BYTE $0xCE; BYTE $0xec; BYTE $0x00
++	PXOR X13, X2
++	MOVBQZX 3(R15), CX
++	MOVQ (AX)(CX*8), X12
++	PUNPCKLQDQ X12, X12
++	BYTE $0x66; BYTE $0x45; BYTE $0x0F; BYTE $0x3A; BYTE $0xCE; BYTE $0xc4; BYTE $0x00
++	PXOR X8, X3
++	ADDQ $4, R15
++	DECQ BX
++	JNZ  fecSum4GFNI128_t
++	LEAQ fecLast16<>(SB), CX
++	MOVOU (CX)(DX*1), X13
++	PAND X13, X0
++	MOVOU 0(DI)(R8*1), X14
++	PXOR X14, X0
++	MOVOU X0, 0(DI)(R8*1)
++	PAND X13, X1
++	MOVOU 0(R11)(R8*1), X14
++	PXOR X14, X1
++	MOVOU X1, 0(R11)(R8*1)
++	PAND X13, X2
++	MOVOU 0(R12)(R8*1), X14
++	PXOR X14, X2
++	MOVOU X2, 0(R12)(R8*1)
++	PAND X13, X3
++	MOVOU 0(R13)(R8*1), X14
++	PXOR X14, X3
++	MOVOU X3, 0(R13)(R8*1)
++fecSum4GFNI128done:
++	RET
+diff --git a/transport/hysteria/tsubasa/fec_sum_arm64.s b/transport/hysteria/tsubasa/fec_sum_arm64.s
+new file mode 100644
+index 0000000..1cfcd4d
+--- /dev/null
++++ b/transport/hysteria/tsubasa/fec_sum_arm64.s
+@@ -0,0 +1,939 @@
++// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
++// Code generated by gen_sumarm64.go; DO NOT EDIT.
++
++//go:build arm64 && !purego
++
++#include "textflag.h"
++
++// PMULL multiplies eight bytes by a coefficient without carries, into 16 bits
++// each, of which 15 are used, and such products can be added up before they are
++// brought back into the field. So 128 bytes are done at a time, 64 of each of two
++// destinations or 128 of one: every source's products are added up in V0 to V15,
++// brought back once, and added to what is there.
++//
++// Apple's processors carry out a PMULL and an EOR of its result as one
++// instruction where the two stand side by side and the EOR writes over the
++// product (dougallj.github.io/applecpu). So a product is made in the register
++// that was freed last, a sum added to it, and that sum's register is the next
++// one's: a source moves the sums by one register, and the next, taken from the
++// last to the first, moves them back. An odd number of sources begins with one
++// of the latter.
++
++DATA fecOver<>+0(SB)/8, $0x69744e533a271d00
++DATA fecOver<>+8(SB)/8, $0
++DATA fecOver<>+16(SB)/8, $0x1d1d1d1d1d1d1d1d
++DATA fecOver<>+24(SB)/8, $0x1d1d1d1d1d1d1d1d
++GLOBL fecOver<>(SB), RODATA|NOPTR, $32
++
++// func sum1(dst *byte, srcs *[]byte, coefs *byte, k, n int)
++TEXT ·fecSum1(SB), 0, $1216-40
++	MOVD dst+0(FP), R0
++	MOVD srcs+8(FP), R10
++	MOVD coefs+16(FP), R11
++	MOVD k+24(FP), R5
++	MOVD n+32(FP), R7
++	MOVD $fecOver<>(SB), R13
++	VLD1 (R13), [V30.B16, V31.B16]
++
++	// A record for each source: its coefficients, all over a register each, and where it is.
++	MOVD $records-1208(SP), R4
++	ADD $63, R4
++	AND $~63, R4
++	MOVD R4, R8
++	MOVD R5, R9
++sum1record:
++	MOVD.P 24(R10), R13
++	VLD1R.P 1(R11), [V0.B16]
++	MOVD R13, 16(R8)
++	FMOVQ.P F0, 32(R8)
++	SUBS $1, R9
++	BNE sum1record
++
++	// The bytes left over at the end are done together with some before them that
++	// have been: added to the destination's last bytes as they are now.
++	MOVD R0, R2
++	ADD R7, R0, R13
++	FLDPQ -128(R13), (F0, F1)
++	FSTPQ (F0, F1), 0(R8)
++	FLDPQ -96(R13), (F0, F1)
++	FSTPQ (F0, F1), 32(R8)
++	FLDPQ -64(R13), (F0, F1)
++	FSTPQ (F0, F1), 64(R8)
++	FLDPQ -32(R13), (F0, F1)
++	FSTPQ (F0, F1), 96(R8)
++	MOVD R8, R10
++	ANDS $127, R7, R14
++	SUB R14, R7
++
++	MOVD $0, R6
++	AND $1, R5, R15
++	CBZ R15, sum1even
++	SUB $32, R4
++sum1even:
++	ADD $1, R5
++	LSR $1, R5
++sum1column:
++	VMOVI $0, V0.B16
++	VMOVI $0, V1.B16
++	VMOVI $0, V2.B16
++	VMOVI $0, V3.B16
++	VMOVI $0, V4.B16
++	VMOVI $0, V5.B16
++	VMOVI $0, V6.B16
++	VMOVI $0, V7.B16
++	VMOVI $0, V8.B16
++	VMOVI $0, V9.B16
++	VMOVI $0, V10.B16
++	VMOVI $0, V11.B16
++	VMOVI $0, V12.B16
++	VMOVI $0, V13.B16
++	VMOVI $0, V14.B16
++	VMOVI $0, V15.B16
++	VMOVI $0, V16.B16
++	ADD $16, R6, R16
++	ADD $32, R6, R17
++	ADD $48, R6, R19
++	ADD $64, R6, R20
++	ADD $80, R6, R21
++	ADD $96, R6, R22
++	ADD $112, R6, R23
++	ADD $191, R6, R24
++	ADD $255, R6, R25
++	MOVD R4, R8
++	MOVD R5, R9
++	CBNZ R15, sum1odd
++	PCALIGN $32
++sum1turn:
++	MOVD 16(R8), R12
++	FMOVQ 0(R8), F21
++	WORD $0xf8b86980 // PRFM PLDL1KEEP, [X12, X24]
++	WORD $0xf8b96980 // PRFM PLDL1KEEP, [X12, X25]
++	WORD $0x3ce66991 // LDR Q17, [X12, X6]
++	WORD $0x3cf06992 // LDR Q18, [X12, X16]
++	WORD $0x3cf16993 // LDR Q19, [X12, X17]
++	WORD $0x3cf36994 // LDR Q20, [X12, X19]
++	VPMULL V21.B8, V17.B8, V16.H8
++	VEOR V0.B16, V16.B16, V16.B16
++	VPMULL2 V21.B16, V17.B16, V0.H8
++	VEOR V1.B16, V0.B16, V0.B16
++	VPMULL V21.B8, V18.B8, V1.H8
++	VEOR V2.B16, V1.B16, V1.B16
++	VPMULL2 V21.B16, V18.B16, V2.H8
++	VEOR V3.B16, V2.B16, V2.B16
++	VPMULL V21.B8, V19.B8, V3.H8
++	VEOR V4.B16, V3.B16, V3.B16
++	VPMULL2 V21.B16, V19.B16, V4.H8
++	VEOR V5.B16, V4.B16, V4.B16
++	VPMULL V21.B8, V20.B8, V5.H8
++	VEOR V6.B16, V5.B16, V5.B16
++	VPMULL2 V21.B16, V20.B16, V6.H8
++	VEOR V7.B16, V6.B16, V6.B16
++	WORD $0x3cf46991 // LDR Q17, [X12, X20]
++	WORD $0x3cf56992 // LDR Q18, [X12, X21]
++	WORD $0x3cf66993 // LDR Q19, [X12, X22]
++	WORD $0x3cf76994 // LDR Q20, [X12, X23]
++	VPMULL V21.B8, V17.B8, V7.H8
++	VEOR V8.B16, V7.B16, V7.B16
++	VPMULL2 V21.B16, V17.B16, V8.H8
++	VEOR V9.B16, V8.B16, V8.B16
++	VPMULL V21.B8, V18.B8, V9.H8
++	VEOR V10.B16, V9.B16, V9.B16
++	VPMULL2 V21.B16, V18.B16, V10.H8
++	VEOR V11.B16, V10.B16, V10.B16
++	VPMULL V21.B8, V19.B8, V11.H8
++	VEOR V12.B16, V11.B16, V11.B16
++	VPMULL2 V21.B16, V19.B16, V12.H8
++	VEOR V13.B16, V12.B16, V12.B16
++	VPMULL V21.B8, V20.B8, V13.H8
++	VEOR V14.B16, V13.B16, V13.B16
++	VPMULL2 V21.B16, V20.B16, V14.H8
++	VEOR V15.B16, V14.B16, V14.B16
++sum1odd:
++	MOVD 48(R8), R12
++	FMOVQ 32(R8), F21
++	WORD $0xf8b86980 // PRFM PLDL1KEEP, [X12, X24]
++	WORD $0xf8b96980 // PRFM PLDL1KEEP, [X12, X25]
++	WORD $0x3cf46991 // LDR Q17, [X12, X20]
++	WORD $0x3cf56992 // LDR Q18, [X12, X21]
++	WORD $0x3cf66993 // LDR Q19, [X12, X22]
++	WORD $0x3cf76994 // LDR Q20, [X12, X23]
++	VPMULL2 V21.B16, V20.B16, V15.H8
++	VEOR V14.B16, V15.B16, V15.B16
++	VPMULL V21.B8, V20.B8, V14.H8
++	VEOR V13.B16, V14.B16, V14.B16
++	VPMULL2 V21.B16, V19.B16, V13.H8
++	VEOR V12.B16, V13.B16, V13.B16
++	VPMULL V21.B8, V19.B8, V12.H8
++	VEOR V11.B16, V12.B16, V12.B16
++	VPMULL2 V21.B16, V18.B16, V11.H8
++	VEOR V10.B16, V11.B16, V11.B16
++	VPMULL V21.B8, V18.B8, V10.H8
++	VEOR V9.B16, V10.B16, V10.B16
++	VPMULL2 V21.B16, V17.B16, V9.H8
++	VEOR V8.B16, V9.B16, V9.B16
++	VPMULL V21.B8, V17.B8, V8.H8
++	VEOR V7.B16, V8.B16, V8.B16
++	WORD $0x3ce66991 // LDR Q17, [X12, X6]
++	WORD $0x3cf06992 // LDR Q18, [X12, X16]
++	WORD $0x3cf16993 // LDR Q19, [X12, X17]
++	WORD $0x3cf36994 // LDR Q20, [X12, X19]
++	VPMULL2 V21.B16, V20.B16, V7.H8
++	VEOR V6.B16, V7.B16, V7.B16
++	VPMULL V21.B8, V20.B8, V6.H8
++	VEOR V5.B16, V6.B16, V6.B16
++	VPMULL2 V21.B16, V19.B16, V5.H8
++	VEOR V4.B16, V5.B16, V5.B16
++	VPMULL V21.B8, V19.B8, V4.H8
++	VEOR V3.B16, V4.B16, V4.B16
++	VPMULL2 V21.B16, V18.B16, V3.H8
++	VEOR V2.B16, V3.B16, V3.B16
++	VPMULL V21.B8, V18.B8, V2.H8
++	VEOR V1.B16, V2.B16, V2.B16
++	VPMULL2 V21.B16, V17.B16, V1.H8
++	VEOR V0.B16, V1.B16, V1.B16
++	VPMULL V21.B8, V17.B8, V0.H8
++	VEOR V16.B16, V0.B16, V0.B16
++	ADD $64, R8
++	SUBS $1, R9
++	BNE sum1turn
++
++	FLDPQ 0(R0), (F19, F20)
++	VUZP1 V1.B16, V0.B16, V17.B16
++	VUZP2 V1.B16, V0.B16, V0.B16
++	VUSHR $4, V0.B16, V1.B16
++	WORD $0x6e3f9c00 // PMUL V0.16B, V0.16B, V31.16B
++	VTBL V1.B16, [V30.B16], V1.B16
++	VEOR3 V0.B16, V1.B16, V17.B16, V17.B16
++	VEOR V17.B16, V19.B16, V17.B16
++	VUZP1 V3.B16, V2.B16, V18.B16
++	VUZP2 V3.B16, V2.B16, V2.B16
++	VUSHR $4, V2.B16, V3.B16
++	WORD $0x6e3f9c42 // PMUL V2.16B, V2.16B, V31.16B
++	VTBL V3.B16, [V30.B16], V3.B16
++	VEOR3 V2.B16, V3.B16, V18.B16, V18.B16
++	VEOR V18.B16, V20.B16, V18.B16
++	FSTPQ (F17, F18), 0(R2)
++	FLDPQ 32(R0), (F19, F20)
++	VUZP1 V5.B16, V4.B16, V17.B16
++	VUZP2 V5.B16, V4.B16, V4.B16
++	VUSHR $4, V4.B16, V5.B16
++	WORD $0x6e3f9c84 // PMUL V4.16B, V4.16B, V31.16B
++	VTBL V5.B16, [V30.B16], V5.B16
++	VEOR3 V4.B16, V5.B16, V17.B16, V17.B16
++	VEOR V17.B16, V19.B16, V17.B16
++	VUZP1 V7.B16, V6.B16, V18.B16
++	VUZP2 V7.B16, V6.B16, V6.B16
++	VUSHR $4, V6.B16, V7.B16
++	WORD $0x6e3f9cc6 // PMUL V6.16B, V6.16B, V31.16B
++	VTBL V7.B16, [V30.B16], V7.B16
++	VEOR3 V6.B16, V7.B16, V18.B16, V18.B16
++	VEOR V18.B16, V20.B16, V18.B16
++	FSTPQ (F17, F18), 32(R2)
++	FLDPQ 64(R0), (F19, F20)
++	VUZP1 V9.B16, V8.B16, V17.B16
++	VUZP2 V9.B16, V8.B16, V8.B16
++	VUSHR $4, V8.B16, V9.B16
++	WORD $0x6e3f9d08 // PMUL V8.16B, V8.16B, V31.16B
++	VTBL V9.B16, [V30.B16], V9.B16
++	VEOR3 V8.B16, V9.B16, V17.B16, V17.B16
++	VEOR V17.B16, V19.B16, V17.B16
++	VUZP1 V11.B16, V10.B16, V18.B16
++	VUZP2 V11.B16, V10.B16, V10.B16
++	VUSHR $4, V10.B16, V11.B16
++	WORD $0x6e3f9d4a // PMUL V10.16B, V10.16B, V31.16B
++	VTBL V11.B16, [V30.B16], V11.B16
++	VEOR3 V10.B16, V11.B16, V18.B16, V18.B16
++	VEOR V18.B16, V20.B16, V18.B16
++	FSTPQ (F17, F18), 64(R2)
++	FLDPQ 96(R0), (F19, F20)
++	VUZP1 V13.B16, V12.B16, V17.B16
++	VUZP2 V13.B16, V12.B16, V12.B16
++	VUSHR $4, V12.B16, V13.B16
++	WORD $0x6e3f9d8c // PMUL V12.16B, V12.16B, V31.16B
++	VTBL V13.B16, [V30.B16], V13.B16
++	VEOR3 V12.B16, V13.B16, V17.B16, V17.B16
++	VEOR V17.B16, V19.B16, V17.B16
++	VUZP1 V15.B16, V14.B16, V18.B16
++	VUZP2 V15.B16, V14.B16, V14.B16
++	VUSHR $4, V14.B16, V15.B16
++	WORD $0x6e3f9dce // PMUL V14.16B, V14.16B, V31.16B
++	VTBL V15.B16, [V30.B16], V15.B16
++	VEOR3 V14.B16, V15.B16, V18.B16, V18.B16
++	VEOR V18.B16, V20.B16, V18.B16
++	FSTPQ (F17, F18), 96(R2)
++	ADD $128, R0
++	ADD $128, R2
++	ADD $128, R6
++	SUBS $128, R7
++	BNE sum1column
++	CBZ R14, sum1done
++	SUB $128, R14, R13
++	ADD R13, R6
++	MOVD R10, R0
++	ADD R13, R2
++	MOVD $0, R14
++	MOVD $128, R7
++	B sum1column
++sum1done:
++	RET
++
++// func sum2(dst1, dst2 *byte, srcs *[]byte, coefs1, coefs2 *byte, k, n int)
++TEXT ·fecSum2(SB), 0, $1728-56
++	MOVD dst1+0(FP), R0
++	MOVD dst2+8(FP), R1
++	MOVD srcs+16(FP), R10
++	MOVD coefs1+24(FP), R11
++	MOVD coefs2+32(FP), R12
++	MOVD k+40(FP), R5
++	MOVD n+48(FP), R7
++	MOVD $fecOver<>(SB), R13
++	VLD1 (R13), [V30.B16, V31.B16]
++
++	// A record for each source: its coefficients, all over a register each, and where it is.
++	MOVD $records-1720(SP), R4
++	ADD $63, R4
++	AND $~63, R4
++	MOVD R4, R8
++	MOVD R5, R9
++sum2record:
++	MOVD.P 24(R10), R13
++	VLD1R.P 1(R11), [V0.B16]
++	VLD1R.P 1(R12), [V1.B16]
++	MOVD R13, 32(R8)
++	FSTPQ.P (F0, F1), 48(R8)
++	SUBS $1, R9
++	BNE sum2record
++
++	// The bytes left over at the end are done together with some before them that
++	// have been: added to the destination's last bytes as they are now.
++	MOVD R0, R2
++	ADD R7, R0, R13
++	FLDPQ -64(R13), (F0, F1)
++	FSTPQ (F0, F1), 0(R8)
++	FLDPQ -32(R13), (F0, F1)
++	FSTPQ (F0, F1), 32(R8)
++	MOVD R1, R3
++	ADD R7, R1, R13
++	FLDPQ -64(R13), (F0, F1)
++	FSTPQ (F0, F1), 64(R8)
++	FLDPQ -32(R13), (F0, F1)
++	FSTPQ (F0, F1), 96(R8)
++	MOVD R8, R10
++	ANDS $63, R7, R14
++	SUB R14, R7
++
++	MOVD $0, R6
++	AND $1, R5, R15
++	CBZ R15, sum2even
++	SUB $48, R4
++sum2even:
++	ADD $1, R5
++	LSR $1, R5
++sum2column:
++	VMOVI $0, V0.B16
++	VMOVI $0, V1.B16
++	VMOVI $0, V2.B16
++	VMOVI $0, V3.B16
++	VMOVI $0, V4.B16
++	VMOVI $0, V5.B16
++	VMOVI $0, V6.B16
++	VMOVI $0, V7.B16
++	VMOVI $0, V8.B16
++	VMOVI $0, V9.B16
++	VMOVI $0, V10.B16
++	VMOVI $0, V11.B16
++	VMOVI $0, V12.B16
++	VMOVI $0, V13.B16
++	VMOVI $0, V14.B16
++	VMOVI $0, V15.B16
++	VMOVI $0, V16.B16
++	ADD $16, R6, R16
++	ADD $32, R6, R17
++	ADD $48, R6, R19
++	MOVD R4, R8
++	MOVD R5, R9
++	CBNZ R15, sum2odd
++	PCALIGN $32
++sum2turn:
++	MOVD 32(R8), R12
++	FLDPQ 0(R8), (F21, F22)
++	WORD $0x3ce66991 // LDR Q17, [X12, X6]
++	WORD $0x3cf06992 // LDR Q18, [X12, X16]
++	WORD $0x3cf16993 // LDR Q19, [X12, X17]
++	WORD $0x3cf36994 // LDR Q20, [X12, X19]
++	VPMULL V21.B8, V17.B8, V16.H8
++	VEOR V0.B16, V16.B16, V16.B16
++	VPMULL2 V21.B16, V17.B16, V0.H8
++	VEOR V1.B16, V0.B16, V0.B16
++	VPMULL V21.B8, V18.B8, V1.H8
++	VEOR V2.B16, V1.B16, V1.B16
++	VPMULL2 V21.B16, V18.B16, V2.H8
++	VEOR V3.B16, V2.B16, V2.B16
++	VPMULL V21.B8, V19.B8, V3.H8
++	VEOR V4.B16, V3.B16, V3.B16
++	VPMULL2 V21.B16, V19.B16, V4.H8
++	VEOR V5.B16, V4.B16, V4.B16
++	VPMULL V21.B8, V20.B8, V5.H8
++	VEOR V6.B16, V5.B16, V5.B16
++	VPMULL2 V21.B16, V20.B16, V6.H8
++	VEOR V7.B16, V6.B16, V6.B16
++	VPMULL V22.B8, V17.B8, V7.H8
++	VEOR V8.B16, V7.B16, V7.B16
++	VPMULL2 V22.B16, V17.B16, V8.H8
++	VEOR V9.B16, V8.B16, V8.B16
++	VPMULL V22.B8, V18.B8, V9.H8
++	VEOR V10.B16, V9.B16, V9.B16
++	VPMULL2 V22.B16, V18.B16, V10.H8
++	VEOR V11.B16, V10.B16, V10.B16
++	VPMULL V22.B8, V19.B8, V11.H8
++	VEOR V12.B16, V11.B16, V11.B16
++	VPMULL2 V22.B16, V19.B16, V12.H8
++	VEOR V13.B16, V12.B16, V12.B16
++	VPMULL V22.B8, V20.B8, V13.H8
++	VEOR V14.B16, V13.B16, V13.B16
++	VPMULL2 V22.B16, V20.B16, V14.H8
++	VEOR V15.B16, V14.B16, V14.B16
++sum2odd:
++	MOVD 80(R8), R12
++	FLDPQ 48(R8), (F21, F22)
++	WORD $0x3ce66991 // LDR Q17, [X12, X6]
++	WORD $0x3cf06992 // LDR Q18, [X12, X16]
++	WORD $0x3cf16993 // LDR Q19, [X12, X17]
++	WORD $0x3cf36994 // LDR Q20, [X12, X19]
++	VPMULL2 V22.B16, V20.B16, V15.H8
++	VEOR V14.B16, V15.B16, V15.B16
++	VPMULL V22.B8, V20.B8, V14.H8
++	VEOR V13.B16, V14.B16, V14.B16
++	VPMULL2 V22.B16, V19.B16, V13.H8
++	VEOR V12.B16, V13.B16, V13.B16
++	VPMULL V22.B8, V19.B8, V12.H8
++	VEOR V11.B16, V12.B16, V12.B16
++	VPMULL2 V22.B16, V18.B16, V11.H8
++	VEOR V10.B16, V11.B16, V11.B16
++	VPMULL V22.B8, V18.B8, V10.H8
++	VEOR V9.B16, V10.B16, V10.B16
++	VPMULL2 V22.B16, V17.B16, V9.H8
++	VEOR V8.B16, V9.B16, V9.B16
++	VPMULL V22.B8, V17.B8, V8.H8
++	VEOR V7.B16, V8.B16, V8.B16
++	VPMULL2 V21.B16, V20.B16, V7.H8
++	VEOR V6.B16, V7.B16, V7.B16
++	VPMULL V21.B8, V20.B8, V6.H8
++	VEOR V5.B16, V6.B16, V6.B16
++	VPMULL2 V21.B16, V19.B16, V5.H8
++	VEOR V4.B16, V5.B16, V5.B16
++	VPMULL V21.B8, V19.B8, V4.H8
++	VEOR V3.B16, V4.B16, V4.B16
++	VPMULL2 V21.B16, V18.B16, V3.H8
++	VEOR V2.B16, V3.B16, V3.B16
++	VPMULL V21.B8, V18.B8, V2.H8
++	VEOR V1.B16, V2.B16, V2.B16
++	VPMULL2 V21.B16, V17.B16, V1.H8
++	VEOR V0.B16, V1.B16, V1.B16
++	VPMULL V21.B8, V17.B8, V0.H8
++	VEOR V16.B16, V0.B16, V0.B16
++	ADD $96, R8
++	SUBS $1, R9
++	BNE sum2turn
++
++	FLDPQ 0(R0), (F19, F20)
++	VUZP1 V1.B16, V0.B16, V17.B16
++	VUZP2 V1.B16, V0.B16, V0.B16
++	VUSHR $4, V0.B16, V1.B16
++	WORD $0x6e3f9c00 // PMUL V0.16B, V0.16B, V31.16B
++	VTBL V1.B16, [V30.B16], V1.B16
++	VEOR3 V0.B16, V1.B16, V17.B16, V17.B16
++	VEOR V17.B16, V19.B16, V17.B16
++	VUZP1 V3.B16, V2.B16, V18.B16
++	VUZP2 V3.B16, V2.B16, V2.B16
++	VUSHR $4, V2.B16, V3.B16
++	WORD $0x6e3f9c42 // PMUL V2.16B, V2.16B, V31.16B
++	VTBL V3.B16, [V30.B16], V3.B16
++	VEOR3 V2.B16, V3.B16, V18.B16, V18.B16
++	VEOR V18.B16, V20.B16, V18.B16
++	FSTPQ (F17, F18), 0(R2)
++	FLDPQ 32(R0), (F19, F20)
++	VUZP1 V5.B16, V4.B16, V17.B16
++	VUZP2 V5.B16, V4.B16, V4.B16
++	VUSHR $4, V4.B16, V5.B16
++	WORD $0x6e3f9c84 // PMUL V4.16B, V4.16B, V31.16B
++	VTBL V5.B16, [V30.B16], V5.B16
++	VEOR3 V4.B16, V5.B16, V17.B16, V17.B16
++	VEOR V17.B16, V19.B16, V17.B16
++	VUZP1 V7.B16, V6.B16, V18.B16
++	VUZP2 V7.B16, V6.B16, V6.B16
++	VUSHR $4, V6.B16, V7.B16
++	WORD $0x6e3f9cc6 // PMUL V6.16B, V6.16B, V31.16B
++	VTBL V7.B16, [V30.B16], V7.B16
++	VEOR3 V6.B16, V7.B16, V18.B16, V18.B16
++	VEOR V18.B16, V20.B16, V18.B16
++	FSTPQ (F17, F18), 32(R2)
++	ADD $64, R0
++	ADD $64, R2
++	FLDPQ 0(R1), (F19, F20)
++	VUZP1 V9.B16, V8.B16, V17.B16
++	VUZP2 V9.B16, V8.B16, V8.B16
++	VUSHR $4, V8.B16, V9.B16
++	WORD $0x6e3f9d08 // PMUL V8.16B, V8.16B, V31.16B
++	VTBL V9.B16, [V30.B16], V9.B16
++	VEOR3 V8.B16, V9.B16, V17.B16, V17.B16
++	VEOR V17.B16, V19.B16, V17.B16
++	VUZP1 V11.B16, V10.B16, V18.B16
++	VUZP2 V11.B16, V10.B16, V10.B16
++	VUSHR $4, V10.B16, V11.B16
++	WORD $0x6e3f9d4a // PMUL V10.16B, V10.16B, V31.16B
++	VTBL V11.B16, [V30.B16], V11.B16
++	VEOR3 V10.B16, V11.B16, V18.B16, V18.B16
++	VEOR V18.B16, V20.B16, V18.B16
++	FSTPQ (F17, F18), 0(R3)
++	FLDPQ 32(R1), (F19, F20)
++	VUZP1 V13.B16, V12.B16, V17.B16
++	VUZP2 V13.B16, V12.B16, V12.B16
++	VUSHR $4, V12.B16, V13.B16
++	WORD $0x6e3f9d8c // PMUL V12.16B, V12.16B, V31.16B
++	VTBL V13.B16, [V30.B16], V13.B16
++	VEOR3 V12.B16, V13.B16, V17.B16, V17.B16
++	VEOR V17.B16, V19.B16, V17.B16
++	VUZP1 V15.B16, V14.B16, V18.B16
++	VUZP2 V15.B16, V14.B16, V14.B16
++	VUSHR $4, V14.B16, V15.B16
++	WORD $0x6e3f9dce // PMUL V14.16B, V14.16B, V31.16B
++	VTBL V15.B16, [V30.B16], V15.B16
++	VEOR3 V14.B16, V15.B16, V18.B16, V18.B16
++	VEOR V18.B16, V20.B16, V18.B16
++	FSTPQ (F17, F18), 32(R3)
++	ADD $64, R1
++	ADD $64, R3
++	ADD $64, R6
++	SUBS $64, R7
++	BNE sum2column
++	CBZ R14, sum2done
++	SUB $64, R14, R13
++	ADD R13, R6
++	MOVD R10, R0
++	ADD R13, R2
++	ADD $64, R10, R1
++	ADD R13, R3
++	MOVD $0, R14
++	MOVD $64, R7
++	B sum2column
++sum2done:
++	RET
++
++// The same for processors that have no EOR3. One that takes instructions in
++// their order (Cortex-A53) would wait for each product before it is added: so
++// four are made back to back, a beat each, in V24 to V27, and then added, and the
++// sums stay where they are.
++
++// func sum1NEON(dst *byte, srcs *[]byte, coefs *byte, k, n int)
++TEXT ·fecSum1NEON(SB), 0, $1216-40
++	MOVD dst+0(FP), R0
++	MOVD srcs+8(FP), R10
++	MOVD coefs+16(FP), R11
++	MOVD k+24(FP), R5
++	MOVD n+32(FP), R7
++	MOVD $fecOver<>(SB), R13
++	VLD1 (R13), [V30.B16, V31.B16]
++
++	// A record for each source: its coefficients, all over a register each, and where it is.
++	MOVD $records-1208(SP), R4
++	ADD $63, R4
++	AND $~63, R4
++	MOVD R4, R8
++	MOVD R5, R9
++sum1NEONrecord:
++	MOVD.P 24(R10), R13
++	VLD1R.P 1(R11), [V0.B16]
++	MOVD R13, 16(R8)
++	FMOVQ.P F0, 32(R8)
++	SUBS $1, R9
++	BNE sum1NEONrecord
++
++	// The bytes left over at the end are done together with some before them that
++	// have been: added to the destination's last bytes as they are now.
++	MOVD R0, R2
++	ADD R7, R0, R13
++	FLDPQ -128(R13), (F0, F1)
++	FSTPQ (F0, F1), 0(R8)
++	FLDPQ -96(R13), (F0, F1)
++	FSTPQ (F0, F1), 32(R8)
++	FLDPQ -64(R13), (F0, F1)
++	FSTPQ (F0, F1), 64(R8)
++	FLDPQ -32(R13), (F0, F1)
++	FSTPQ (F0, F1), 96(R8)
++	MOVD R8, R10
++	ANDS $127, R7, R14
++	SUB R14, R7
++
++	MOVD $0, R6
++sum1NEONcolumn:
++	VMOVI $0, V0.B16
++	VMOVI $0, V1.B16
++	VMOVI $0, V2.B16
++	VMOVI $0, V3.B16
++	VMOVI $0, V4.B16
++	VMOVI $0, V5.B16
++	VMOVI $0, V6.B16
++	VMOVI $0, V7.B16
++	VMOVI $0, V8.B16
++	VMOVI $0, V9.B16
++	VMOVI $0, V10.B16
++	VMOVI $0, V11.B16
++	VMOVI $0, V12.B16
++	VMOVI $0, V13.B16
++	VMOVI $0, V14.B16
++	VMOVI $0, V15.B16
++	ADD $16, R6, R16
++	ADD $32, R6, R17
++	ADD $48, R6, R19
++	ADD $64, R6, R20
++	ADD $80, R6, R21
++	ADD $96, R6, R22
++	ADD $112, R6, R23
++	ADD $191, R6, R24
++	ADD $255, R6, R25
++	MOVD R4, R8
++	MOVD R5, R9
++	PCALIGN $32
++sum1NEONturn:
++	MOVD 16(R8), R12
++	FMOVQ 0(R8), F21
++	WORD $0xf8b86980 // PRFM PLDL1KEEP, [X12, X24]
++	WORD $0xf8b96980 // PRFM PLDL1KEEP, [X12, X25]
++	WORD $0x3ce66991 // LDR Q17, [X12, X6]
++	WORD $0x3cf06992 // LDR Q18, [X12, X16]
++	WORD $0x3cf16993 // LDR Q19, [X12, X17]
++	WORD $0x3cf36994 // LDR Q20, [X12, X19]
++	VPMULL V21.B8, V17.B8, V24.H8
++	VPMULL2 V21.B16, V17.B16, V25.H8
++	VPMULL V21.B8, V18.B8, V26.H8
++	VPMULL2 V21.B16, V18.B16, V27.H8
++	VEOR V24.B16, V0.B16, V0.B16
++	VEOR V25.B16, V1.B16, V1.B16
++	VEOR V26.B16, V2.B16, V2.B16
++	VEOR V27.B16, V3.B16, V3.B16
++	VPMULL V21.B8, V19.B8, V24.H8
++	VPMULL2 V21.B16, V19.B16, V25.H8
++	VPMULL V21.B8, V20.B8, V26.H8
++	VPMULL2 V21.B16, V20.B16, V27.H8
++	VEOR V24.B16, V4.B16, V4.B16
++	VEOR V25.B16, V5.B16, V5.B16
++	VEOR V26.B16, V6.B16, V6.B16
++	VEOR V27.B16, V7.B16, V7.B16
++	WORD $0x3cf46991 // LDR Q17, [X12, X20]
++	WORD $0x3cf56992 // LDR Q18, [X12, X21]
++	WORD $0x3cf66993 // LDR Q19, [X12, X22]
++	WORD $0x3cf76994 // LDR Q20, [X12, X23]
++	VPMULL V21.B8, V17.B8, V24.H8
++	VPMULL2 V21.B16, V17.B16, V25.H8
++	VPMULL V21.B8, V18.B8, V26.H8
++	VPMULL2 V21.B16, V18.B16, V27.H8
++	VEOR V24.B16, V8.B16, V8.B16
++	VEOR V25.B16, V9.B16, V9.B16
++	VEOR V26.B16, V10.B16, V10.B16
++	VEOR V27.B16, V11.B16, V11.B16
++	VPMULL V21.B8, V19.B8, V24.H8
++	VPMULL2 V21.B16, V19.B16, V25.H8
++	VPMULL V21.B8, V20.B8, V26.H8
++	VPMULL2 V21.B16, V20.B16, V27.H8
++	VEOR V24.B16, V12.B16, V12.B16
++	VEOR V25.B16, V13.B16, V13.B16
++	VEOR V26.B16, V14.B16, V14.B16
++	VEOR V27.B16, V15.B16, V15.B16
++	ADD $32, R8
++	SUBS $1, R9
++	BNE sum1NEONturn
++
++	FLDPQ 0(R0), (F19, F20)
++	VUZP1 V1.B16, V0.B16, V17.B16
++	VUZP2 V1.B16, V0.B16, V0.B16
++	VUSHR $4, V0.B16, V1.B16
++	WORD $0x6e3f9c00 // PMUL V0.16B, V0.16B, V31.16B
++	VTBL V1.B16, [V30.B16], V1.B16
++	VEOR V0.B16, V17.B16, V17.B16
++	VEOR V1.B16, V17.B16, V17.B16
++	VEOR V17.B16, V19.B16, V17.B16
++	VUZP1 V3.B16, V2.B16, V18.B16
++	VUZP2 V3.B16, V2.B16, V2.B16
++	VUSHR $4, V2.B16, V3.B16
++	WORD $0x6e3f9c42 // PMUL V2.16B, V2.16B, V31.16B
++	VTBL V3.B16, [V30.B16], V3.B16
++	VEOR V2.B16, V18.B16, V18.B16
++	VEOR V3.B16, V18.B16, V18.B16
++	VEOR V18.B16, V20.B16, V18.B16
++	FSTPQ (F17, F18), 0(R2)
++	FLDPQ 32(R0), (F19, F20)
++	VUZP1 V5.B16, V4.B16, V17.B16
++	VUZP2 V5.B16, V4.B16, V4.B16
++	VUSHR $4, V4.B16, V5.B16
++	WORD $0x6e3f9c84 // PMUL V4.16B, V4.16B, V31.16B
++	VTBL V5.B16, [V30.B16], V5.B16
++	VEOR V4.B16, V17.B16, V17.B16
++	VEOR V5.B16, V17.B16, V17.B16
++	VEOR V17.B16, V19.B16, V17.B16
++	VUZP1 V7.B16, V6.B16, V18.B16
++	VUZP2 V7.B16, V6.B16, V6.B16
++	VUSHR $4, V6.B16, V7.B16
++	WORD $0x6e3f9cc6 // PMUL V6.16B, V6.16B, V31.16B
++	VTBL V7.B16, [V30.B16], V7.B16
++	VEOR V6.B16, V18.B16, V18.B16
++	VEOR V7.B16, V18.B16, V18.B16
++	VEOR V18.B16, V20.B16, V18.B16
++	FSTPQ (F17, F18), 32(R2)
++	FLDPQ 64(R0), (F19, F20)
++	VUZP1 V9.B16, V8.B16, V17.B16
++	VUZP2 V9.B16, V8.B16, V8.B16
++	VUSHR $4, V8.B16, V9.B16
++	WORD $0x6e3f9d08 // PMUL V8.16B, V8.16B, V31.16B
++	VTBL V9.B16, [V30.B16], V9.B16
++	VEOR V8.B16, V17.B16, V17.B16
++	VEOR V9.B16, V17.B16, V17.B16
++	VEOR V17.B16, V19.B16, V17.B16
++	VUZP1 V11.B16, V10.B16, V18.B16
++	VUZP2 V11.B16, V10.B16, V10.B16
++	VUSHR $4, V10.B16, V11.B16
++	WORD $0x6e3f9d4a // PMUL V10.16B, V10.16B, V31.16B
++	VTBL V11.B16, [V30.B16], V11.B16
++	VEOR V10.B16, V18.B16, V18.B16
++	VEOR V11.B16, V18.B16, V18.B16
++	VEOR V18.B16, V20.B16, V18.B16
++	FSTPQ (F17, F18), 64(R2)
++	FLDPQ 96(R0), (F19, F20)
++	VUZP1 V13.B16, V12.B16, V17.B16
++	VUZP2 V13.B16, V12.B16, V12.B16
++	VUSHR $4, V12.B16, V13.B16
++	WORD $0x6e3f9d8c // PMUL V12.16B, V12.16B, V31.16B
++	VTBL V13.B16, [V30.B16], V13.B16
++	VEOR V12.B16, V17.B16, V17.B16
++	VEOR V13.B16, V17.B16, V17.B16
++	VEOR V17.B16, V19.B16, V17.B16
++	VUZP1 V15.B16, V14.B16, V18.B16
++	VUZP2 V15.B16, V14.B16, V14.B16
++	VUSHR $4, V14.B16, V15.B16
++	WORD $0x6e3f9dce // PMUL V14.16B, V14.16B, V31.16B
++	VTBL V15.B16, [V30.B16], V15.B16
++	VEOR V14.B16, V18.B16, V18.B16
++	VEOR V15.B16, V18.B16, V18.B16
++	VEOR V18.B16, V20.B16, V18.B16
++	FSTPQ (F17, F18), 96(R2)
++	ADD $128, R0
++	ADD $128, R2
++	ADD $128, R6
++	SUBS $128, R7
++	BNE sum1NEONcolumn
++	CBZ R14, sum1NEONdone
++	SUB $128, R14, R13
++	ADD R13, R6
++	MOVD R10, R0
++	ADD R13, R2
++	MOVD $0, R14
++	MOVD $128, R7
++	B sum1NEONcolumn
++sum1NEONdone:
++	RET
++
++// func sum2NEON(dst1, dst2 *byte, srcs *[]byte, coefs1, coefs2 *byte, k, n int)
++TEXT ·fecSum2NEON(SB), 0, $1728-56
++	MOVD dst1+0(FP), R0
++	MOVD dst2+8(FP), R1
++	MOVD srcs+16(FP), R10
++	MOVD coefs1+24(FP), R11
++	MOVD coefs2+32(FP), R12
++	MOVD k+40(FP), R5
++	MOVD n+48(FP), R7
++	MOVD $fecOver<>(SB), R13
++	VLD1 (R13), [V30.B16, V31.B16]
++
++	// A record for each source: its coefficients, all over a register each, and where it is.
++	MOVD $records-1720(SP), R4
++	ADD $63, R4
++	AND $~63, R4
++	MOVD R4, R8
++	MOVD R5, R9
++sum2NEONrecord:
++	MOVD.P 24(R10), R13
++	VLD1R.P 1(R11), [V0.B16]
++	VLD1R.P 1(R12), [V1.B16]
++	MOVD R13, 32(R8)
++	FSTPQ.P (F0, F1), 48(R8)
++	SUBS $1, R9
++	BNE sum2NEONrecord
++
++	// The bytes left over at the end are done together with some before them that
++	// have been: added to the destination's last bytes as they are now.
++	MOVD R0, R2
++	ADD R7, R0, R13
++	FLDPQ -64(R13), (F0, F1)
++	FSTPQ (F0, F1), 0(R8)
++	FLDPQ -32(R13), (F0, F1)
++	FSTPQ (F0, F1), 32(R8)
++	MOVD R1, R3
++	ADD R7, R1, R13
++	FLDPQ -64(R13), (F0, F1)
++	FSTPQ (F0, F1), 64(R8)
++	FLDPQ -32(R13), (F0, F1)
++	FSTPQ (F0, F1), 96(R8)
++	MOVD R8, R10
++	ANDS $63, R7, R14
++	SUB R14, R7
++
++	MOVD $0, R6
++sum2NEONcolumn:
++	VMOVI $0, V0.B16
++	VMOVI $0, V1.B16
++	VMOVI $0, V2.B16
++	VMOVI $0, V3.B16
++	VMOVI $0, V4.B16
++	VMOVI $0, V5.B16
++	VMOVI $0, V6.B16
++	VMOVI $0, V7.B16
++	VMOVI $0, V8.B16
++	VMOVI $0, V9.B16
++	VMOVI $0, V10.B16
++	VMOVI $0, V11.B16
++	VMOVI $0, V12.B16
++	VMOVI $0, V13.B16
++	VMOVI $0, V14.B16
++	VMOVI $0, V15.B16
++	ADD $16, R6, R16
++	ADD $32, R6, R17
++	ADD $48, R6, R19
++	ADD $127, R6, R24
++	MOVD R4, R8
++	MOVD R5, R9
++	PCALIGN $32
++sum2NEONturn:
++	MOVD 32(R8), R12
++	FLDPQ 0(R8), (F21, F22)
++	WORD $0xf8b86980 // PRFM PLDL1KEEP, [X12, X24]
++	WORD $0x3ce66991 // LDR Q17, [X12, X6]
++	WORD $0x3cf06992 // LDR Q18, [X12, X16]
++	WORD $0x3cf16993 // LDR Q19, [X12, X17]
++	WORD $0x3cf36994 // LDR Q20, [X12, X19]
++	VPMULL V21.B8, V17.B8, V24.H8
++	VPMULL2 V21.B16, V17.B16, V25.H8
++	VPMULL V21.B8, V18.B8, V26.H8
++	VPMULL2 V21.B16, V18.B16, V27.H8
++	VEOR V24.B16, V0.B16, V0.B16
++	VEOR V25.B16, V1.B16, V1.B16
++	VEOR V26.B16, V2.B16, V2.B16
++	VEOR V27.B16, V3.B16, V3.B16
++	VPMULL V21.B8, V19.B8, V24.H8
++	VPMULL2 V21.B16, V19.B16, V25.H8
++	VPMULL V21.B8, V20.B8, V26.H8
++	VPMULL2 V21.B16, V20.B16, V27.H8
++	VEOR V24.B16, V4.B16, V4.B16
++	VEOR V25.B16, V5.B16, V5.B16
++	VEOR V26.B16, V6.B16, V6.B16
++	VEOR V27.B16, V7.B16, V7.B16
++	VPMULL V22.B8, V17.B8, V24.H8
++	VPMULL2 V22.B16, V17.B16, V25.H8
++	VPMULL V22.B8, V18.B8, V26.H8
++	VPMULL2 V22.B16, V18.B16, V27.H8
++	VEOR V24.B16, V8.B16, V8.B16
++	VEOR V25.B16, V9.B16, V9.B16
++	VEOR V26.B16, V10.B16, V10.B16
++	VEOR V27.B16, V11.B16, V11.B16
++	VPMULL V22.B8, V19.B8, V24.H8
++	VPMULL2 V22.B16, V19.B16, V25.H8
++	VPMULL V22.B8, V20.B8, V26.H8
++	VPMULL2 V22.B16, V20.B16, V27.H8
++	VEOR V24.B16, V12.B16, V12.B16
++	VEOR V25.B16, V13.B16, V13.B16
++	VEOR V26.B16, V14.B16, V14.B16
++	VEOR V27.B16, V15.B16, V15.B16
++	ADD $48, R8
++	SUBS $1, R9
++	BNE sum2NEONturn
++
++	FLDPQ 0(R0), (F19, F20)
++	VUZP1 V1.B16, V0.B16, V17.B16
++	VUZP2 V1.B16, V0.B16, V0.B16
++	VUSHR $4, V0.B16, V1.B16
++	WORD $0x6e3f9c00 // PMUL V0.16B, V0.16B, V31.16B
++	VTBL V1.B16, [V30.B16], V1.B16
++	VEOR V0.B16, V17.B16, V17.B16
++	VEOR V1.B16, V17.B16, V17.B16
++	VEOR V17.B16, V19.B16, V17.B16
++	VUZP1 V3.B16, V2.B16, V18.B16
++	VUZP2 V3.B16, V2.B16, V2.B16
++	VUSHR $4, V2.B16, V3.B16
++	WORD $0x6e3f9c42 // PMUL V2.16B, V2.16B, V31.16B
++	VTBL V3.B16, [V30.B16], V3.B16
++	VEOR V2.B16, V18.B16, V18.B16
++	VEOR V3.B16, V18.B16, V18.B16
++	VEOR V18.B16, V20.B16, V18.B16
++	FSTPQ (F17, F18), 0(R2)
++	FLDPQ 32(R0), (F19, F20)
++	VUZP1 V5.B16, V4.B16, V17.B16
++	VUZP2 V5.B16, V4.B16, V4.B16
++	VUSHR $4, V4.B16, V5.B16
++	WORD $0x6e3f9c84 // PMUL V4.16B, V4.16B, V31.16B
++	VTBL V5.B16, [V30.B16], V5.B16
++	VEOR V4.B16, V17.B16, V17.B16
++	VEOR V5.B16, V17.B16, V17.B16
++	VEOR V17.B16, V19.B16, V17.B16
++	VUZP1 V7.B16, V6.B16, V18.B16
++	VUZP2 V7.B16, V6.B16, V6.B16
++	VUSHR $4, V6.B16, V7.B16
++	WORD $0x6e3f9cc6 // PMUL V6.16B, V6.16B, V31.16B
++	VTBL V7.B16, [V30.B16], V7.B16
++	VEOR V6.B16, V18.B16, V18.B16
++	VEOR V7.B16, V18.B16, V18.B16
++	VEOR V18.B16, V20.B16, V18.B16
++	FSTPQ (F17, F18), 32(R2)
++	ADD $64, R0
++	ADD $64, R2
++	FLDPQ 0(R1), (F19, F20)
++	VUZP1 V9.B16, V8.B16, V17.B16
++	VUZP2 V9.B16, V8.B16, V8.B16
++	VUSHR $4, V8.B16, V9.B16
++	WORD $0x6e3f9d08 // PMUL V8.16B, V8.16B, V31.16B
++	VTBL V9.B16, [V30.B16], V9.B16
++	VEOR V8.B16, V17.B16, V17.B16
++	VEOR V9.B16, V17.B16, V17.B16
++	VEOR V17.B16, V19.B16, V17.B16
++	VUZP1 V11.B16, V10.B16, V18.B16
++	VUZP2 V11.B16, V10.B16, V10.B16
++	VUSHR $4, V10.B16, V11.B16
++	WORD $0x6e3f9d4a // PMUL V10.16B, V10.16B, V31.16B
++	VTBL V11.B16, [V30.B16], V11.B16
++	VEOR V10.B16, V18.B16, V18.B16
++	VEOR V11.B16, V18.B16, V18.B16
++	VEOR V18.B16, V20.B16, V18.B16
++	FSTPQ (F17, F18), 0(R3)
++	FLDPQ 32(R1), (F19, F20)
++	VUZP1 V13.B16, V12.B16, V17.B16
++	VUZP2 V13.B16, V12.B16, V12.B16
++	VUSHR $4, V12.B16, V13.B16
++	WORD $0x6e3f9d8c // PMUL V12.16B, V12.16B, V31.16B
++	VTBL V13.B16, [V30.B16], V13.B16
++	VEOR V12.B16, V17.B16, V17.B16
++	VEOR V13.B16, V17.B16, V17.B16
++	VEOR V17.B16, V19.B16, V17.B16
++	VUZP1 V15.B16, V14.B16, V18.B16
++	VUZP2 V15.B16, V14.B16, V14.B16
++	VUSHR $4, V14.B16, V15.B16
++	WORD $0x6e3f9dce // PMUL V14.16B, V14.16B, V31.16B
++	VTBL V15.B16, [V30.B16], V15.B16
++	VEOR V14.B16, V18.B16, V18.B16
++	VEOR V15.B16, V18.B16, V18.B16
++	VEOR V18.B16, V20.B16, V18.B16
++	FSTPQ (F17, F18), 32(R3)
++	ADD $64, R1
++	ADD $64, R3
++	ADD $64, R6
++	SUBS $64, R7
++	BNE sum2NEONcolumn
++	CBZ R14, sum2NEONdone
++	SUB $64, R14, R13
++	ADD R13, R6
++	MOVD R10, R0
++	ADD R13, R2
++	ADD $64, R10, R1
++	ADD R13, R3
++	MOVD $0, R14
++	MOVD $64, R7
++	B sum2NEONcolumn
++sum2NEONdone:
++	RET
+diff --git a/transport/hysteria/tsubasa/proto.go b/transport/hysteria/tsubasa/proto.go
+index 17d3f79..2a3907b 100644
+--- a/transport/hysteria/tsubasa/proto.go
++++ b/transport/hysteria/tsubasa/proto.go
+@@ -965,8 +965,27 @@ func (e *tsPathEstimator) onAckEx(a tsAckInfo, now time.Time) (clean bool, vanis
+ 	e.mu.Lock()
+ 	defer e.mu.Unlock()
+ 
+-	if e.haveLast && (a.PktsRecv < e.lastAck.PktsRecv || int32(a.HighSeq-e.lastAck.HighSeq) <= 0) {
+-		return false, 0
++	if e.haveLast {
++		if a.PktsRecv < e.lastAck.PktsRecv {
++			return false, 0
++		}
++		diff := int32(a.HighSeq - e.lastAck.HighSeq)
++		if diff < 0 {
++			return false, 0
++		}
++		if diff == 0 {
++			if late := a.PktsRecv - e.lastAck.PktsRecv; late > 0 {
++				e.lossRecv += math.Min(float64(late), math.Max(e.lossSent-e.lossRecv, 0))
++				for i := range e.since {
++					e.since[i].recv += math.Min(float64(late), math.Max(e.since[i].sent-e.since[i].recv, 0))
++				}
++				e.lastAck = a
++				if a.BytesRecv > 0 {
++					e.haveBytes = true
++				}
++			}
++			return false, 0
++		}
+ 	}
+ 	slot := &e.sent[a.HighSeq&tsEstRingMask]
+ 	if slot.valid && slot.seq == a.HighSeq {
+diff --git a/transport/hysteria/tsubasa/tsubasa_hardening_test.go b/transport/hysteria/tsubasa/tsubasa_hardening_test.go
+new file mode 100644
+index 0000000..49d092d
+--- /dev/null
++++ b/transport/hysteria/tsubasa/tsubasa_hardening_test.go
+@@ -0,0 +1,141 @@
++package tsubasa
++
++import (
++	"errors"
++	"os/exec"
++	"strings"
++	"testing"
++	"time"
++)
++
++func TestLateAckCreditsLoss(t *testing.T) {
++	e := newTsPathEstimatorAt(time.Unix(1000, 0))
++	now := time.Unix(1000, 0)
++	var seq uint32
++	var pkts, bytes uint64
++	for i := 0; i < 8; i++ {
++		seq += 10
++		pkts += 8
++		bytes += 8 * 1000
++		e.onAckEx(tsAckInfo{HighSeq: seq, PktsRecv: pkts, BytesRecv: bytes}, now.Add(time.Duration(i)*10*time.Millisecond))
++	}
++	before, ok := e.loss()
++	if !ok {
++		t.Fatal("loss not known")
++	}
++	e.onAckEx(tsAckInfo{HighSeq: seq, PktsRecv: pkts + 2, BytesRecv: bytes + 2000}, now.Add(100*time.Millisecond))
++	after, _ := e.loss()
++	if after >= before {
++		t.Fatalf("late same-high ACK did not credit loss: before=%.3f after=%.3f", before, after)
++	}
++	if e.lastAck.PktsRecv != pkts+2 || e.lastAck.BytesRecv != bytes+2000 {
++		t.Fatalf("lastAck not updated for late packets: %+v", e.lastAck)
++	}
++}
++
++func TestAutoWireFellClearsTrialBackoff(t *testing.T) {
++	a := newTsAutoWire()
++	var bytes uint64
++	step := func(delta uint64, lossy, probeUp bool) tsAutoAct {
++		bytes += delta
++		return a.step(tsAutoIn{bytes: bytes, streams: bytes, took: tsAutoEvery, rtt: 100 * time.Millisecond, lossy: lossy, probeUp: probeUp})
++	}
++	for i := 0; i < 4; i++ {
++		step(4<<20, false, false)
++	}
++	step(4<<20, false, false)
++	step(4<<20, false, true)
++	for i := 0; i < 4; i++ {
++		step(400<<10, true, true)
++	}
++	if a.rest == 0 {
++		t.Fatal("expected failed trial backoff before throttling")
++	}
++	// UDP runs healthy for a while after the failed trial, then is throttled.
++	for i := 0; i < 8; i++ {
++		step(4<<20, false, false)
++	}
++	var last tsAutoAct
++	for i := 0; i < tsAutoTicks; i++ {
++		last = step(100<<10, true, false)
++	}
++	if a.rest != 0 {
++		t.Fatalf("fell did not clear rest: rest=%d", a.rest)
++	}
++	if a.phase != tsAutoProbing || last != tsActStartProbe {
++		t.Fatalf("expected probing after fell, got last=%v phase=%v fake=%v", last, a.phase, a.fake)
++	}
++}
++
++func TestFakeTCPClientRSTAllowsRetry(t *testing.T) {
++	cli := newTSFakeTCPEndpointV4(testFTCPIP4, 40000, testFTSIP4, 443, 1000, false)
++	srv := newTSFakeTCPEndpointV4(testFTSIP4, 443, testFTCPIP4, 40000, 5000, true)
++	syn := cli.Open()
++	synack, _ := srv.OnPacket(syn)
++	if len(synack) != 1 {
++		t.Fatalf("expected SYN-ACK, got %d", len(synack))
++	}
++	cli.OnPacket(srv.Reset())
++	if cli.isClosed() {
++		t.Fatal("client SYN RST must not permanently close the endpoint")
++	}
++	if !cli.refused() {
++		t.Fatal("client SYN RST must mark refused")
++	}
++	// Retry SYN; server in SynRcvd answers again, client must still be able to establish.
++	syn2 := cli.Open()
++	if syn2 == nil {
++		t.Fatal("client must retransmit SYN after RST")
++	}
++	synack2, _ := srv.OnPacket(syn2)
++	if len(synack2) != 1 {
++		t.Fatalf("expected retried SYN-ACK, got %d", len(synack2))
++	}
++	ack, _ := cli.OnPacket(synack2[0])
++	if !cli.Established() || len(ack) != 1 {
++		t.Fatal("client must establish after retried SYN-ACK")
++	}
++	if cli.refused() {
++		t.Fatal("refused must clear on establishment")
++	}
++}
++
++func TestCVEICMPGuardNftRule(t *testing.T) {
++	origLook, origExec := tsFWLookPath, tsFWExec
++	defer func() { tsFWLookPath, tsFWExec = origLook, origExec }()
++	var calls []string
++	tsFWLookPath = func(name string) (string, error) {
++		if name == "nft" {
++			return "/usr/sbin/nft", nil
++		}
++		return "", exec.ErrNotFound
++	}
++	tsFWExec = func(bin string, args ...string) ([]byte, error) {
++		line := bin + " " + strings.Join(args, " ")
++		calls = append(calls, line)
++		if args[0] == "list" {
++			return nil, errors.New("no such table")
++		}
++		return nil, nil
++	}
++	rule, err := tsAddCVEICMPGuard()
++	if err != nil {
++		t.Fatalf("unexpected err: %v", err)
++	}
++	if err := rule.Close(); err != nil {
++		t.Fatalf("close err: %v", err)
++	}
++	foundRule, foundDelete := false, false
++	for _, c := range calls {
++		if strings.Contains(c, "nft add rule inet tsubasa_faketcp_icmp_guard pre") &&
++			strings.Contains(c, "@th,160,8 127 drop") && strings.Contains(c, "iifname != lo") {
++			foundRule = true
++		}
++		if strings.Contains(c, "nft delete table inet tsubasa_faketcp_icmp_guard") {
++			foundDelete = true
++		}
++	}
++	if !foundRule || !foundDelete {
++		t.Fatalf("missing CVE guard rule/cleanup: %v", calls)
++	}
++}
+-- 
+2.55.0.windows.5
+
