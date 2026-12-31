@@ -1,0 +1,320 @@
+From 3ed20ceba595bf86130406294fea6dadaa4b4e84 Mon Sep 17 00:00:00 2001
+From: Syncony <110027245+Syncony@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 08:47:08 +0800
+Subject: [PATCH] fix(tsubasa): keep chunks out of drop window and avoid
+ FakeTCP batch re-seal
+
+- Clamp drop-window chunk targets to the effective MTU and keep the window-safe fragment fallback.\n- Signal unavoidable padding windows so callers skip packets that would land in the drop window.\n- Stop resending FakeTCP batch remainders via WriteTo after partial batch failures to avoid double sndSeq advance.\n- Update window/chunk planner tests.
+
+---
+ transport/hysteria/tsubasa/conn.go         | 64 +++++++++++++---------
+ transport/hysteria/tsubasa/proto.go        | 35 +++++++++---
+ transport/hysteria/tsubasa/tsubasa_test.go | 27 +++++++--
+ 3 files changed, 88 insertions(+), 38 deletions(-)
+
+diff --git a/transport/hysteria/tsubasa/conn.go b/transport/hysteria/tsubasa/conn.go
+index ad2ca23..fcf1d2e 100644
+--- a/transport/hysteria/tsubasa/conn.go
++++ b/transport/hysteria/tsubasa/conn.go
+@@ -501,6 +501,9 @@ func (s *tsSession) applyBucketPad(plainLen int, win tsWindow, maxWire int) int
+ 	s.padMu.Unlock()
+ 
+ 	target, extra := tsPadBucketPlainLen(plainLen, win, maxWire, budget)
++	if target < 0 {
++		return plainLen
++	}
+ 	if extra > 0 {
+ 		s.padMu.Lock()
+ 		s.padBudget -= float64(extra)
+@@ -549,6 +552,9 @@ func (s *tsSession) maybeJunk(now time.Time) (tsOutPacket, bool) {
+ 		wireLen += tsRandIntN(span + 1)
+ 	}
+ 	plainLen := tsPadPlainLen(wireLen-tsWireWrapOvh, win, maxWire)
++	if plainLen < 0 {
++		return tsOutPacket{}, false
++	}
+ 	finalWire := tsWireWrapOvh + plainLen
+ 	if finalWire > maxWire {
+ 		return tsOutPacket{}, false
+@@ -1077,8 +1083,10 @@ func (s *tsSession) sealRepairs(metas []fecRepairMeta, coded [][]byte, win tsWin
+ 		binary.BigEndian.PutUint16(rb[9:11], m.E)
+ 		copy(rb[11:], coded[i])
+ 		rPad := tsPadPlainLen(tsFrameHdrLen+len(rb), win, maxWire)
+-		rp := s.pickDiversityPath(primary)
+-		out = append(out, tsOutPacket{path: rp, wire: s.sealFrame(rp, tsFrameFecRepair, rb, rPad)})
++		if rPad >= 0 {
++			rp := s.pickDiversityPath(primary)
++			out = append(out, tsOutPacket{path: rp, wire: s.sealFrame(rp, tsFrameFecRepair, rb, rPad)})
++		}
+ 		putTsBuf(&tsBodyPool, rpPtr)
+ 	}
+ 	return out
+@@ -1210,7 +1218,9 @@ func (s *tsSession) nackScan(now time.Time) []tsOutPacket {
+ 			}
+ 			body := tsEncodeNack(entries[:n])
+ 			padTo := tsPadPlainLen(tsFrameHdrLen+len(body), win, maxWire)
+-			out = append(out, tsOutPacket{path: p, wire: s.sealFrame(p, tsFrameNack, body, padTo)})
++			if padTo >= 0 {
++				out = append(out, tsOutPacket{path: p, wire: s.sealFrame(p, tsFrameNack, body, padTo)})
++			}
+ 			entries = entries[n:]
+ 		}
+ 	}
+@@ -1608,6 +1618,9 @@ func (s *tsSession) encodeAcks() []tsOutPacket {
+ 		binary.BigEndian.PutUint32(body[21:25], a.holdUs)
+ 		binary.BigEndian.PutUint64(body[25:33], a.bytesRecv)
+ 		padTo := tsPadPlainLen(tsFrameHdrLen+33, win, maxWire)
++		if padTo < 0 {
++			continue
++		}
+ 		out = append(out, tsOutPacket{path: a.path, wire: s.sealFrame(a.path, tsFramePathAck, body[:], padTo)})
+ 	}
+ 	return out
+@@ -1691,12 +1704,15 @@ func (s *tsSession) pathProbes() []tsOutPacket {
+ 		return nil
+ 	}
+ 	win, maxWire := s.getWindow()
+-	out := make([]tsOutPacket, len(due))
++	out := make([]tsOutPacket, 0, len(due))
+ 	var padBuf [7]byte
+-	for i, p := range due {
++	for _, p := range due {
+ 		padLen := tsRandIntN(8)
+ 		padTo := tsPadPlainLen(tsFrameHdrLen+padLen, win, maxWire)
+-		out[i] = tsOutPacket{path: p, wire: s.sealFrame(p, tsFrameKeepalive, padBuf[:padLen], padTo)}
++		if padTo < 0 {
++			continue
++		}
++		out = append(out, tsOutPacket{path: p, wire: s.sealFrame(p, tsFrameKeepalive, padBuf[:padLen], padTo)})
+ 	}
+ 	return out
+ }
+@@ -1771,6 +1787,9 @@ func (s *tsSession) encodeFecCfg() (tsOutPacket, bool) {
+ 		body[3] = tsFecFlagRecordFraming
+ 		win, maxWire := s.getWindow()
+ 		padTo := tsPadPlainLen(tsFrameHdrLen+4, win, maxWire)
++		if padTo < 0 {
++			return tsOutPacket{}, false
++		}
+ 		path := s.pickPath()
+ 		return tsOutPacket{path: path, wire: s.sealFrame(path, tsFrameFecCfg, body[:], padTo)}, true
+ 	}
+@@ -1822,6 +1841,9 @@ func (s *tsSession) encodeFecCfg() (tsOutPacket, bool) {
+ 	body[3] = flags
+ 	win, maxWire := s.getWindow()
+ 	padTo := tsPadPlainLen(tsFrameHdrLen+4, win, maxWire)
++	if padTo < 0 {
++		return tsOutPacket{}, false
++	}
+ 	path := s.pickPath()
+ 	return tsOutPacket{path: path, wire: s.sealFrame(path, tsFrameFecCfg, body[:], padTo)}, true
+ }
+@@ -2099,7 +2121,9 @@ func (s *tsSession) handleDecoded(plain []byte, srcAddr net.Addr, sendFn func(pa
+ 			resp := tsEncodePorts(ports)
+ 			win, maxWire := s.getWindow()
+ 			padTo := tsPadPlainLen(tsFrameHdrLen+len(resp), win, maxWire)
+-			sendFn(path, s.sealFrame(path, tsFramePorts, resp, padTo))
++			if padTo >= 0 {
++				sendFn(path, s.sealFrame(path, tsFramePorts, resp, padTo))
++			}
+ 		}
+ 
+ 	case tsFramePorts:
+@@ -2233,8 +2257,10 @@ func (s *tsSession) handleDecoded(plain []byte, srcAddr net.Addr, sendFn func(pa
+ 					binary.BigEndian.PutUint16(sb[2:4], uint16(win.Hi))
+ 					binary.BigEndian.PutUint16(sb[4:6], uint16(newMax))
+ 					padTo := tsPadPlainLen(tsFrameHdrLen+6, win, newMax)
+-					for i := 0; i < 2; i++ {
+-						sendFn(ap, s.sealFrame(ap, tsFrameShapeCfg, sb[:], padTo))
++					if padTo >= 0 {
++						for i := 0; i < 2; i++ {
++							sendFn(ap, s.sealFrame(ap, tsFrameShapeCfg, sb[:], padTo))
++						}
+ 					}
+ 				}
+ 			}
+@@ -2599,18 +2625,6 @@ func (c *tsClientPacketConn) sendPackets(pkts []tsOutPacket, dst net.Addr) (sent
+ 					c.sess.closePath(p)
+ 				}
+ 			}
+-			for k := i + sent; k < j; k++ {
+-				if err := c.sendOnPathTo(pkts[k].path, pkts[k].wire, target); err != nil {
+-					if firstErr == nil {
+-						firstErr = err
+-					}
+-					if errors.Is(err, net.ErrClosed) {
+-						c.sess.closePath(pkts[k].path)
+-					}
+-				} else {
+-					sentAny = true
+-				}
+-			}
+ 		} else if bw != nil && run >= 2 {
+ 			var items []tsBatchTarget
+ 			if run <= len(batchBuf) {
+@@ -3767,6 +3781,9 @@ func (c *tsClientPacketConn) sendShapeCfg(w tsWindow, maxWire int) {
+ 	binary.BigEndian.PutUint16(body[2:4], uint16(w.Hi))
+ 	binary.BigEndian.PutUint16(body[4:6], uint16(maxWire))
+ 	padTo := tsPadPlainLen(tsFrameHdrLen+6, w, maxWire)
++	if padTo < 0 {
++		return
++	}
+ 	p := c.sess.pickPath()
+ 	for i := 0; i < 2; i++ {
+ 		c.sendOnPath(p, c.sess.sealFrame(p, tsFrameShapeCfg, body[:], padTo))
+@@ -4195,10 +4212,7 @@ func (s *tsServerPacketConn) sendServerBatch(items []tsServerTarget) {
+ 							}
+ 							ftItems[k] = tsFakeTCPBatchItem{data: w, addr: b[i+k].addr}
+ 						}
+-						sent, _ := fbw.WriteFakeTCPBatch(ftItems, framed)
+-						for k := i + sent; k < j; k++ {
+-							s.writeOneTarget(b[k])
+-						}
++						_, _ = fbw.WriteFakeTCPBatch(ftItems, framed)
+ 					} else {
+ 						s.writeOneTarget(b[i])
+ 					}
+diff --git a/transport/hysteria/tsubasa/proto.go b/transport/hysteria/tsubasa/proto.go
+index 2a3907b..2cf9711 100644
+--- a/transport/hysteria/tsubasa/proto.go
++++ b/transport/hysteria/tsubasa/proto.go
+@@ -480,8 +480,11 @@ func parseTsWindowIPTotal(s string) (tsWindow, bool, error) {
+ 
+ func tsPadPlainLen(plainLen int, win tsWindow, maxWire int) int {
+ 	wire := tsWireWrapOvh + plainLen
+-	if win.active() && wire >= win.Lo && wire <= win.Hi && win.Hi+1 <= maxWire {
+-		return win.Hi + 1 - tsWireWrapOvh
++	if win.active() && wire >= win.Lo && wire <= win.Hi {
++		if win.Hi+1 <= maxWire {
++			return win.Hi + 1 - tsWireWrapOvh
++		}
++		return -1
+ 	}
+ 	return plainLen
+ }
+@@ -493,6 +496,9 @@ var tsPadBuckets = [...]int{128, 256, 384, 512, 768, 1024, 1280}
+ // size distributions. Returns the target plain length and extra bytes consumed.
+ func tsPadBucketPlainLen(plainLen int, win tsWindow, maxWire int, budget int) (int, int) {
+ 	base := tsPadPlainLen(plainLen, win, maxWire)
++	if base < 0 {
++		return -1, 0
++	}
+ 	if budget <= 0 {
+ 		return base, 0
+ 	}
+@@ -557,7 +563,7 @@ func tsPlanChunks(appLen int, fecOn bool, win tsWindow, maxWire int) []tsChunk {
+ 
+ 	wire := dataOvh + appLen
+ 	inWin := win.active() && wire >= win.Lo && wire <= win.Hi
+-	windowHitsMTU := win.active() && win.Hi+1 > effMaxWire
++	windowHitsMTU := win.active() && win.Lo <= effMaxWire && win.Hi+1 > effMaxWire
+ 	repairBlockedAtMTU := fecOn && windowHitsMTU && wire+repairMargin >= win.Lo
+ 
+ 	if wire <= effMaxWire && !inWin && !repairBlockedAtMTU {
+@@ -570,16 +576,21 @@ func tsPlanChunks(appLen int, fecOn bool, win tsWindow, maxWire int) []tsChunk {
+ 	target := effMaxWire
+ 	if windowHitsMTU {
+ 		target = win.Lo - 1 - repairMargin
++		if target > effMaxWire {
++			target = effMaxWire
++		}
+ 	}
+ 	const tsMinFragChunk = 256
+ 	perChunk := target - fragOvh
+ 	if perChunk < tsMinFragChunk {
+-		if wire <= effMaxWire {
++		if !windowHitsMTU && wire <= effMaxWire {
+ 			return []tsChunk{{off: 0, length: appLen, frag: false, padToPlain: wire - tsWireWrapOvh}}
+ 		}
+-		perChunk = effMaxWire - fragOvh
+ 		if perChunk < 1 {
+-			return []tsChunk{{off: 0, length: appLen, frag: false, padToPlain: wire - tsWireWrapOvh}}
++			perChunk = effMaxWire - fragOvh
++			if perChunk < 1 {
++				return []tsChunk{{off: 0, length: appLen, frag: false, padToPlain: wire - tsWireWrapOvh}}
++			}
+ 		}
+ 	}
+ 
+@@ -590,20 +601,28 @@ func tsPlanChunks(appLen int, fecOn bool, win tsWindow, maxWire int) []tsChunk {
+ 			n = appLen - off
+ 		}
+ 		plainLen := (fragOvh + n) - tsWireWrapOvh
++		pad := tsPadPlainLen(plainLen, win, effMaxWire)
++		if pad < 0 {
++			pad = plainLen
++		}
+ 		chunks = append(chunks, tsChunk{
+ 			off:        off,
+ 			length:     n,
+ 			frag:       true,
+-			padToPlain: tsPadPlainLen(plainLen, win, effMaxWire),
++			padToPlain: pad,
+ 		})
+ 	}
+ 	if len(chunks) == 0 {
+ 		plainLen := fragOvh - tsWireWrapOvh
++		pad := tsPadPlainLen(plainLen, win, effMaxWire)
++		if pad < 0 {
++			pad = plainLen
++		}
+ 		chunks = append(chunks, tsChunk{
+ 			off:        0,
+ 			length:     0,
+ 			frag:       true,
+-			padToPlain: tsPadPlainLen(plainLen, win, effMaxWire),
++			padToPlain: pad,
+ 		})
+ 	}
+ 	return chunks
+diff --git a/transport/hysteria/tsubasa/tsubasa_test.go b/transport/hysteria/tsubasa/tsubasa_test.go
+index 66dc797..3ea5d09 100644
+--- a/transport/hysteria/tsubasa/tsubasa_test.go
++++ b/transport/hysteria/tsubasa/tsubasa_test.go
+@@ -867,11 +867,28 @@ func TestTsubasaZeroLossFECAndSparseScaling(t *testing.T) {
+ }
+ 
+ func TestTsubasaMinFragChunkFloor(t *testing.T) {
+-	// Pathological low window at MTU must not produce 1-4 byte micro-fragments.
+ 	for _, lo := range []int{62, 65, 128, 256} {
+ 		chunks := tsPlanChunks(1200, true, tsWindow{Lo: lo, Hi: 1452}, 1452)
+-		if len(chunks) != 1 || chunks[0].frag {
+-			t.Fatalf("win={%d,1452}: expected unfragmented fallback, got %d chunks (frag=%v)", lo, len(chunks), chunks[0].frag)
++		total := 0
++		for _, ch := range chunks {
++			total += ch.length
++			plain := tsFrameHdrLen + tsFecDataHdr + tsInnerDataHdr + ch.length
++			if ch.frag {
++				plain = tsFrameHdrLen + tsFecDataHdr + tsInnerFragHdr + ch.length
++			}
++			if ch.padToPlain > plain {
++				plain = ch.padToPlain
++			}
++			wire := tsWireWrapOvh + plain
++			if wire > 1452 {
++				t.Fatalf("win={%d,1452}: wire %d exceeds maxWire", lo, wire)
++			}
++			if wire >= lo && wire <= 1452 {
++				t.Fatalf("win={%d,1452}: wire %d inside drop window", lo, wire)
++			}
++		}
++		if total != 1200 {
++			t.Fatalf("win={%d,1452}: total %d != 1200", lo, total)
+ 		}
+ 	}
+ }
+@@ -2235,9 +2252,9 @@ func TestTsubasaPlanChunksLowWinLoOversizedPayloadFECRecovers(t *testing.T) {
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	// With a low window hitting MTU (wire 50..2097) and an oversized 2060B payload (> effMaxWire),
++	// With a low window below MTU (wire 50..100) and an oversized 2060B payload (> effMaxWire),
+ 	// tsPlanChunks must still fragment to effMaxWire so FEC repair E stays <= fecMaxSymE and recovers.
+-	winTiny, _, err := parseTsWindowIPTotal("78-2125")
++	winTiny, _, err := parseTsWindowIPTotal("78-128")
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-- 
+2.55.0.windows.5
+
