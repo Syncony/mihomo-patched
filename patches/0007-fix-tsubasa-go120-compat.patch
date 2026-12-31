@@ -1,0 +1,85 @@
+From 71b182713e619afc0eae7a41affac17bb6dcbe86 Mon Sep 17 00:00:00 2001
+From: Syncony <110027245+Syncony@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 08:52:14 +0800
+Subject: [PATCH] fix(tsubasa): keep mihomo go1.20 language compatibility
+
+Replace Go 1.21 min/max/clear builtins in autowire.go and fec_kernel_arm64.go so mihomo's go 1.20 module builds and cross-compiles.
+
+---
+ transport/hysteria/tsubasa/autowire.go         | 17 ++++++++++++++---
+ transport/hysteria/tsubasa/fec_kernel_arm64.go | 12 ++++++++++--
+ 2 files changed, 24 insertions(+), 5 deletions(-)
+
+diff --git a/transport/hysteria/tsubasa/autowire.go b/transport/hysteria/tsubasa/autowire.go
+index 6bf0602..0d5ed63 100644
+--- a/transport/hysteria/tsubasa/autowire.go
++++ b/transport/hysteria/tsubasa/autowire.go
+@@ -222,13 +222,20 @@ func (a *tsAutoWire) nothing(trial bool) {
+ }
+ 
+ func (a *tsAutoWire) fell(lossy bool) bool {
+-	n := max(len(a.past)-tsAutoTicks, 0)
++	n := len(a.past) - tsAutoTicks
++	if n < 0 {
++		n = 0
++	}
+ 	before := tsAutoTransfer(a.past[:n])
+ 	if len(before) < tsAutoTicks {
+ 		return false
+ 	}
++	share := a.share
++	if share > 0.5 {
++		share = 0.5
++	}
+ 	for _, t := range a.past[n:] {
+-		if t.bytes == 0 || !t.asked && !lossy || tsAutoShare(t, before) >= min(a.share, 0.5) {
++		if t.bytes == 0 || !t.asked && !lossy || tsAutoShare(t, before) >= share {
+ 			return false
+ 		}
+ 	}
+@@ -241,7 +248,11 @@ func tsAutoShare(t tsAutoTick, ts []tsAutoTick) float64 {
+ 		bytes[i] = ts[i].bytes
+ 	}
+ 	slices.Sort(bytes)
+-	return float64(t.bytes) / float64(max(bytes[len(bytes)/2], 1))
++	med := bytes[len(bytes)/2]
++	if med < 1 {
++		med = 1
++	}
++	return float64(t.bytes) / float64(med)
+ }
+ 
+ func tsAutoSpan(ts []tsAutoTick) (lo, hi tsAutoTick) {
+diff --git a/transport/hysteria/tsubasa/fec_kernel_arm64.go b/transport/hysteria/tsubasa/fec_kernel_arm64.go
+index 4b581d8..1f1afc1 100644
+--- a/transport/hysteria/tsubasa/fec_kernel_arm64.go
++++ b/transport/hysteria/tsubasa/fec_kernel_arm64.go
+@@ -117,7 +117,11 @@ func fecArmCalibrate(pmull *fecKernel) int {
+ 	if gain <= 0 {
+ 		return math.MaxInt
+ 	}
+-	return max(few, few+1+int((bFew-aFew)*time.Duration(many-few)/gain))
++	v := few + 1 + int((bFew-aFew)*time.Duration(many-few)/gain)
++	if v < few {
++		v = few
++	}
++	return v
+ }
+ 
+ type fecSumRoom struct {
+@@ -173,7 +177,11 @@ func fecSumRuns(dsts, srcs, coeffs [][]byte, l int) {
+ 				room.coef[j] = append(room.coef[j], coeffs[j][i])
+ 			}
+ 		}
+-		defer clear(src)
++		defer func() {
++			for i := range src {
++				src[i] = nil
++			}
++		}()
+ 		room.src, srcs, coeffs = src, src, room.coef[:]
+ 		k = len(srcs)
+ 	}
+-- 
+2.55.0.windows.5
+
