@@ -75,7 +75,7 @@ jobs:
           rm -rf ../sing-quic-patched
           cp -a "${SING_QUIC_DIR}" ../sing-quic-patched
           chmod -R u+w ../sing-quic-patched
-          (cd ../sing-quic-patched && git apply ../self/patches/sing-quic/hysteria2/service.patch)
+          (cd ../sing-quic-patched && (git apply ../self/patches/sing-quic/hysteria2/service.patch || git apply -C1 ../self/patches/sing-quic/hysteria2/service.patch))
           cp ../self/patches/sing-quic/hysteria2/congestion/brutal.go ../sing-quic-patched/hysteria2/congestion/brutal.go
           cp ../self/patches/sing-quic/hysteria2/congestion/brutal_test.go ../sing-quic-patched/hysteria2/congestion/brutal_test.go
           go mod edit -replace github.com/metacubex/sing-quic=../sing-quic-patched

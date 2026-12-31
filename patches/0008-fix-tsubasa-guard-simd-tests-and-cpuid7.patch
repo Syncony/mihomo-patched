@@ -1,0 +1,142 @@
+From 5724d2e1ef70c9b4596c69aad57fcfadbb0986c3 Mon Sep 17 00:00:00 2001
+From: Syncony <110027245+Syncony@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 14:21:05 +0800
+Subject: [PATCH] fix(tsubasa): gate SIMD sum tests by CPU features and guard
+ CPUID leaf 7
+
+---
+ .../hysteria/tsubasa/fec_extra_amd64_test.go  | 41 +++++++++++++------
+ .../hysteria/tsubasa/fec_extra_arm64_test.go  | 17 +++++++-
+ transport/hysteria/tsubasa/fec_kernel_amd64.s |  9 ++++
+ 3 files changed, 53 insertions(+), 14 deletions(-)
+
+diff --git a/transport/hysteria/tsubasa/fec_extra_amd64_test.go b/transport/hysteria/tsubasa/fec_extra_amd64_test.go
+index 4a6901e..9a9e7f4 100644
+--- a/transport/hysteria/tsubasa/fec_extra_amd64_test.go
++++ b/transport/hysteria/tsubasa/fec_extra_amd64_test.go
+@@ -8,6 +8,19 @@ import (
+ )
+ 
+ func TestExtraAmd64SumKernels(t *testing.T) {
++	hasKernel := func(name string) bool {
++		for _, k := range fecKernels {
++			if k.name == name {
++				return k.usable
++			}
++		}
++		return false
++	}
++	hasSSSE3 := hasKernel("ssse3")
++	hasGFNI128 := hasKernel("gfni128")
++	if !hasSSSE3 && !hasGFNI128 {
++		t.Skip("no SSSE3 or GFNI128 support on this CPU")
++	}
+ 	rng := rand.New(rand.NewSource(7))
+ 	for _, n := range []int{16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 1400} {
+ 		srcs := make([][]byte, 3)
+@@ -55,17 +68,21 @@ func TestExtraAmd64SumKernels(t *testing.T) {
+ 				}
+ 			}
+ 		}
+-		run("ssse3-2", 2, func(dsts *[4]*byte) {
+-			fecSum2SSSE3(dsts, n, &srcPtrs[0], len(srcs), &coef[0], fecNibbles)
+-		})
+-		run("ssse3-4", 4, func(dsts *[4]*byte) {
+-			fecSum4SSSE3(dsts, n, &srcPtrs[0], len(srcs), &coef[0], fecNibbles)
+-		})
+-		run("gfni128-2", 2, func(dsts *[4]*byte) {
+-			fecSum2GFNI128(dsts, n, &srcPtrs[0], len(srcs), &coef[0], fecAffine)
+-		})
+-		run("gfni128-4", 4, func(dsts *[4]*byte) {
+-			fecSum4GFNI128(dsts, n, &srcPtrs[0], len(srcs), &coef[0], fecAffine)
+-		})
++		if hasSSSE3 {
++			run("ssse3-2", 2, func(dsts *[4]*byte) {
++				fecSum2SSSE3(dsts, n, &srcPtrs[0], len(srcs), &coef[0], fecNibbles)
++			})
++			run("ssse3-4", 4, func(dsts *[4]*byte) {
++				fecSum4SSSE3(dsts, n, &srcPtrs[0], len(srcs), &coef[0], fecNibbles)
++			})
++		}
++		if hasGFNI128 {
++			run("gfni128-2", 2, func(dsts *[4]*byte) {
++				fecSum2GFNI128(dsts, n, &srcPtrs[0], len(srcs), &coef[0], fecAffine)
++			})
++			run("gfni128-4", 4, func(dsts *[4]*byte) {
++				fecSum4GFNI128(dsts, n, &srcPtrs[0], len(srcs), &coef[0], fecAffine)
++			})
++		}
+ 	}
+ }
+diff --git a/transport/hysteria/tsubasa/fec_extra_arm64_test.go b/transport/hysteria/tsubasa/fec_extra_arm64_test.go
+index 134a131..104cb30 100644
+--- a/transport/hysteria/tsubasa/fec_extra_arm64_test.go
++++ b/transport/hysteria/tsubasa/fec_extra_arm64_test.go
+@@ -8,6 +8,15 @@ import (
+ )
+ 
+ func TestExtraArm64SumKernels(t *testing.T) {
++	hasKernel := func(name string) bool {
++		for _, k := range fecKernels {
++			if k.name == name {
++				return k.usable
++			}
++		}
++		return false
++	}
++	hasEOR3 := hasKernel("neon-eor3")
+ 	rng := rand.New(rand.NewSource(9))
+ 	for _, n := range []int{64, 128, 129, 256, 1400} {
+ 		srcs := make([][]byte, 3)
+@@ -35,7 +44,9 @@ func TestExtraArm64SumKernels(t *testing.T) {
+ 			}
+ 		}
+ 		if n >= 128 {
+-			run1("sum1", fecSum1)
++			if hasEOR3 {
++				run1("sum1", fecSum1)
++			}
+ 			run1("sum1NEON", fecSum1NEON)
+ 		}
+ 		if n >= 64 {
+@@ -53,7 +64,9 @@ func TestExtraArm64SumKernels(t *testing.T) {
+ 					}
+ 				}
+ 			}
+-			check2("sum2", fecSum2)
++			if hasEOR3 {
++				check2("sum2", fecSum2)
++			}
+ 			check2("sum2NEON", fecSum2NEON)
+ 		}
+ 	}
+diff --git a/transport/hysteria/tsubasa/fec_kernel_amd64.s b/transport/hysteria/tsubasa/fec_kernel_amd64.s
+index 9caaf64..09b8c8e 100644
+--- a/transport/hysteria/tsubasa/fec_kernel_amd64.s
++++ b/transport/hysteria/tsubasa/fec_kernel_amd64.s
+@@ -4,6 +4,10 @@
+ 
+ // func fecCpuid7() (ebx, ecx, edx uint32)
+ TEXT ·fecCpuid7(SB), NOSPLIT, $0-12
++	MOVL $0, AX
++	CPUID
++	CMPL AX, $7
++	JB   noLeaf7
+ 	MOVL $7, AX
+ 	MOVL $0, CX
+ 	CPUID
+@@ -11,6 +15,11 @@ TEXT ·fecCpuid7(SB), NOSPLIT, $0-12
+ 	MOVL CX, ecx+4(FP)
+ 	MOVL DX, edx+8(FP)
+ 	RET
++noLeaf7:
++	MOVL $0, ebx+0(FP)
++	MOVL $0, ecx+4(FP)
++	MOVL $0, edx+8(FP)
++	RET
+ 
+ // Zeros, then ones: the 32 bytes from r on keep the last r of 32.
+ DATA last<>+0(SB)/8, $0
+-- 
+2.55.0.windows.5
+
