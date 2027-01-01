@@ -1,4 +1,4 @@
-From 32b1d821cbf40ed7e345bb4bb0d48e6c90a02577 Mon Sep 17 00:00:00 2001
+From 6ea6536db0f2a58684d6fd053d5a77e0c0626ec0 Mon Sep 17 00:00:00 2001
 From: Syncony <110027245+Syncony@users.noreply.github.com>
 Date: Fri, 1 Jan 2027 17:02:31 +0800
 Subject: [PATCH] fix(tsubasa,bbr): fix BBR unit mismatch, ARM64 FEC slope,
@@ -9,14 +9,14 @@ Subject: [PATCH] fix(tsubasa,bbr): fix BBR unit mismatch, ARM64 FEC slope,
  transport/hysteria/tsubasa/conn.go            |  70 ++++++--
  transport/hysteria/tsubasa/faketcp.go         |  12 ++
  transport/hysteria/tsubasa/faketcp_linux.go   |  35 ++--
- .../hysteria/tsubasa/faketcp_linux_test.go    |  47 +++++
+ .../hysteria/tsubasa/faketcp_linux_test.go    |  79 +++++++++
  .../hysteria/tsubasa/faketcp_pieces_linux.go  |   8 +-
  .../hysteria/tsubasa/fec_extra_arm64_test.go  |  17 ++
  .../hysteria/tsubasa/fec_kernel_arm64.go      |  20 ++-
  .../hysteria/tsubasa/tsubasa_audit_test.go    | 163 ++++++++++++++++++
  transport/tuic/congestion_v2/bbr_adaptive.go  |   4 +-
  .../tuic/congestion_v2/bbr_audit_test.go      |  17 ++
- 11 files changed, 366 insertions(+), 38 deletions(-)
+ 11 files changed, 398 insertions(+), 38 deletions(-)
 
 diff --git a/transport/hysteria/tsubasa/autowire.go b/transport/hysteria/tsubasa/autowire.go
 index 9b498b4e..ff71466a 100644
@@ -310,7 +310,7 @@ index 73f05ed3..f1f7f793 100644
  		if hlen == 0 {
  			if ep.isClosed() {
 diff --git a/transport/hysteria/tsubasa/faketcp_linux_test.go b/transport/hysteria/tsubasa/faketcp_linux_test.go
-index 947419e5..7a944720 100644
+index 947419e5..e03caa48 100644
 --- a/transport/hysteria/tsubasa/faketcp_linux_test.go
 +++ b/transport/hysteria/tsubasa/faketcp_linux_test.go
 @@ -3,11 +3,13 @@
@@ -327,7 +327,7 @@ index 947419e5..7a944720 100644
  	"unsafe"
  
  	"golang.org/x/sys/unix"
-@@ -57,3 +59,48 @@ func TestSendmmsgRawErrorReturnsZero(t *testing.T) {
+@@ -57,3 +59,80 @@ func TestSendmmsgRawErrorReturnsZero(t *testing.T) {
  		t.Fatalf("expected n=0 on sendmmsg error, got n=%d", n)
  	}
  }
@@ -346,25 +346,57 @@ index 947419e5..7a944720 100644
 +}
 +
 +func TestSendmmsgRawNonBlocking(t *testing.T) {
-+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM, 0)
++	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 +	if err != nil {
-+		t.Fatalf("Socketpair failed: %v", err)
++		t.Fatalf("Listen failed: %v", err)
 +	}
-+	defer unix.Close(fds[0])
-+	defer unix.Close(fds[1])
-+	_ = unix.SetsockoptInt(fds[0], unix.SOL_SOCKET, unix.SO_SNDBUF, 4096)
++	defer ln.Close()
 +
-+	payload := make([]byte, 1024)
-+	for i := 0; i < 4096; i++ {
-+		if err := unix.Send(fds[0], payload, unix.MSG_DONTWAIT); errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
-+			break
++	accepted := make(chan net.Conn, 1)
++	go func() {
++		c, aerr := ln.Accept()
++		if aerr == nil {
++			accepted <- c
 +		}
++	}()
++	c1, err := net.Dial("tcp4", ln.Addr().String())
++	if err != nil {
++		t.Fatalf("Dial failed: %v", err)
++	}
++	defer c1.Close()
++	c2 := <-accepted
++	defer c2.Close()
++
++	_ = c1.(*net.TCPConn).SetWriteBuffer(4096)
++	_ = c2.(*net.TCPConn).SetReadBuffer(4096)
++	f, err := c1.(*net.TCPConn).File()
++	if err != nil {
++		t.Fatalf("File() failed: %v", err)
++	}
++	defer f.Close()
++	fd := int(f.Fd())
++	if err := unix.SetNonblock(fd, false); err != nil {
++		t.Fatalf("SetNonblock(false) failed: %v", err)
++	}
++
++	payload := make([]byte, 4096)
++	filled := false
++	for i := 0; i < 4096; i++ {
++		if err := unix.Send(fd, payload, unix.MSG_DONTWAIT); errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
++			filled = true
++			break
++		} else if err != nil {
++			t.Fatalf("fill send failed: %v", err)
++		}
++	}
++	if !filled {
++		t.Fatal("failed to fill TCP send buffer")
 +	}
 +
 +	var hdrs [1][tsFakeTCPHdrMost]byte
 +	done := make(chan error, 1)
 +	go func() {
-+		_, e := tsSendmmsgRaw(fds[0], false, netip.MustParseAddr("127.0.0.1"), hdrs[:], tsFakeTCPIPv4HdrLen+tsFakeTCPHdrLen, [][]byte{payload})
++		_, e := tsSendmmsgRaw(fd, false, netip.MustParseAddr("127.0.0.1"), hdrs[:], tsFakeTCPIPv4HdrLen+tsFakeTCPHdrLen, [][]byte{payload})
 +		done <- e
 +	}()
 +	select {
