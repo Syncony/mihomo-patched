@@ -1,0 +1,699 @@
+From acfe6c451b94dd19960e75a9568e81b33dbb6835 Mon Sep 17 00:00:00 2001
+From: Syncony <110027245+Syncony@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 14:01:32 +0800
+Subject: [PATCH] feat(hysteria2,tsubasa): pin random port for obfs-faketcp and
+ handle wide port ranges
+
+---
+ adapter/outbound/hysteria2.go                 |  72 ++++++----
+ adapter/outbound/hysteria2_test.go            | 106 +++++++++++++--
+ adapter/outbound/hysteria2_tsubasa.go         |  57 +++++++-
+ transport/hysteria/tsubasa/faketcp.go         |  33 +++++
+ transport/hysteria/tsubasa/faketcp_linux.go   |  17 ++-
+ transport/hysteria/tsubasa/proto.go           | 128 +++++++++++++++++-
+ .../hysteria/tsubasa/tsubasa_audit_test.go    |  57 ++++++++
+ 7 files changed, 409 insertions(+), 61 deletions(-)
+
+diff --git a/adapter/outbound/hysteria2.go b/adapter/outbound/hysteria2.go
+index cfee0971..78d6778f 100644
+--- a/adapter/outbound/hysteria2.go
++++ b/adapter/outbound/hysteria2.go
+@@ -214,7 +214,24 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
+ 		DisablePathMTUDiscovery:        useTsubasaObfs,
+ 	}
+ 
+-	tsubasaState, err := newHysteria2TsubasaState(option, useTsubasaObfs)
++	var serverPorts []uint16
++	if option.Ports != "" {
++		ranges, err := utils.NewUnsignedRanges[uint16](option.Ports)
++		if err != nil {
++			return nil, err
++		}
++		ranges.Range(func(port uint16) bool {
++			if port > 0 {
++				serverPorts = append(serverPorts, port)
++			}
++			return true
++		})
++	}
++	if option.Port == 0 && len(serverPorts) == 0 {
++		return nil, errors.New("invalid port")
++	}
++
++	tsubasaState, err := newHysteria2TsubasaState(option, useTsubasaObfs, serverPorts)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -261,37 +278,14 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
+ 		HandshakeTimeout: time.Duration(option.HandshakeTimeout) * time.Second,
+ 	}
+ 
+-	var serverPorts []uint16
+-	if option.Ports != "" {
+-		ranges, err := utils.NewUnsignedRanges[uint16](option.Ports)
++	if len(serverPorts) > 0 {
++		hopInterval, hopIntervalMax, err := resolveHysteria2PortHopping(option.HopInterval, useTsubasaObfs && (option.ObfsFakeTCP || option.ObfsFakeTCPAuto))
+ 		if err != nil {
+ 			return nil, err
+ 		}
+-		ranges.Range(func(port uint16) bool {
+-			serverPorts = append(serverPorts, port)
+-			return true
+-		})
+-		if len(serverPorts) > 0 {
+-			hopRange, err := utils.NewUnsignedRange[uint64](option.HopInterval)
+-			if err != nil {
+-				return nil, err
+-			}
+-			start, end := hopRange.Start(), hopRange.End()
+-			if start == 0 {
+-				start = defaultHopInterval
+-			} else if start < minHopInterval {
+-				start = minHopInterval
+-			}
+-			if end < start {
+-				end = start
+-			}
+-			clientOptions.HopInterval = time.Duration(start) * time.Second
+-			clientOptions.HopIntervalMax = time.Duration(end) * time.Second
+-			clientOptions.ServerPorts = serverPorts
+-		}
+-	}
+-	if option.Port == 0 && len(serverPorts) == 0 {
+-		return nil, errors.New("invalid port")
++		clientOptions.HopInterval = hopInterval
++		clientOptions.HopIntervalMax = hopIntervalMax
++		clientOptions.ServerPorts = serverPorts
+ 	}
+ 
+ 	if option.RealmOpts.Enable {
+@@ -346,3 +340,23 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
+ 
+ 	return outbound, nil
+ }
++
++func resolveHysteria2PortHopping(hopIntervalStr string, pinFakeTCP bool) (time.Duration, time.Duration, error) {
++	if pinFakeTCP {
++		return 0, 0, nil
++	}
++	hopRange, err := utils.NewUnsignedRange[uint64](hopIntervalStr)
++	if err != nil {
++		return 0, 0, err
++	}
++	start, end := hopRange.Start(), hopRange.End()
++	if start == 0 {
++		start = defaultHopInterval
++	} else if start < minHopInterval {
++		start = minHopInterval
++	}
++	if end < start {
++		end = start
++	}
++	return time.Duration(start) * time.Second, time.Duration(end) * time.Second, nil
++}
+diff --git a/adapter/outbound/hysteria2_test.go b/adapter/outbound/hysteria2_test.go
+index ac498224..ce74cd79 100644
+--- a/adapter/outbound/hysteria2_test.go
++++ b/adapter/outbound/hysteria2_test.go
+@@ -2,8 +2,11 @@ package outbound
+ 
+ import (
+ 	"net/netip"
++	"strings"
+ 	"testing"
++	"time"
+ 
++	"github.com/metacubex/mihomo/common/utils"
+ 	"github.com/metacubex/mihomo/component/dialer"
+ )
+ 
+@@ -52,25 +55,102 @@ func TestResolveFakeTCPInterface(t *testing.T) {
+ 	}
+ }
+ 
+-func TestHysteria2TsubasaRejectsFakeTCPWithPorts(t *testing.T) {
+-	opt1 := Hysteria2Option{
++func TestHysteria2TsubasaFakeTCPWithPortsPinsAndReusesPorts(t *testing.T) {
++	for _, tc := range []struct {
++		name        string
++		ports       string
++		obfsPorts   string
++		fakeTCP     bool
++		fakeTCPAuto bool
++	}{
++		{name: "faketcp_wide_range_reuse", ports: "20000-20500", fakeTCP: true},
++		{name: "faketcp_auto_slash_reuse", ports: "443/8443,20000-20010", fakeTCPAuto: true},
++		{name: "faketcp_explicit_obfs_ports_preserved", ports: "20000-20500", obfsPorts: "20001,20009", fakeTCP: true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			opt := Hysteria2Option{
++				Name:         tc.name,
++				Server:       "127.0.0.1",
++				Port:         0,
++				Ports:        tc.ports,
++				Obfs:         "tsubasa",
++				ObfsPassword: "pw",
++			}
++			opt.ObfsPorts = tc.obfsPorts
++			opt.ObfsFakeTCP = tc.fakeTCP
++			opt.ObfsFakeTCPAuto = tc.fakeTCPAuto
++
++			ranges, err := utils.NewUnsignedRanges[uint16](tc.ports)
++			if err != nil {
++				t.Fatalf("parse ports failed: %v", err)
++			}
++			var serverPorts []uint16
++			ranges.Range(func(port uint16) bool {
++				if port > 0 {
++					serverPorts = append(serverPorts, port)
++				}
++				return true
++			})
++
++			st, err := newHysteria2TsubasaState(opt, true, serverPorts)
++			if err != nil {
++				t.Fatalf("newHysteria2TsubasaState failed: %v", err)
++			}
++			if tc.obfsPorts != "" {
++				if st.opts.Ports != tc.obfsPorts {
++					t.Fatalf("explicit obfs-ports changed: got %q want %q", st.opts.Ports, tc.obfsPorts)
++				}
++			} else if len(serverPorts) > 64 {
++				parts := strings.Split(st.opts.Ports, ",")
++				if len(parts) != 64 || parts[0] != "20000" || parts[len(parts)-1] != "20500" {
++					t.Fatalf("unexpected sampled obfs-ports: len=%d val=%q", len(parts), st.opts.Ports)
++				}
++			} else if st.opts.Ports == "" {
++				t.Fatal("expected obfs-ports to be auto-populated from ports")
++			}
++
++			out, err := NewHysteria2(opt)
++			if err != nil {
++				t.Fatalf("NewHysteria2 failed: %v", err)
++			}
++			if out == nil {
++				t.Fatal("NewHysteria2 returned nil")
++			}
++		})
++	}
++
++	hop0, max0, err := resolveHysteria2PortHopping("10-20", true)
++	if err != nil || hop0 != 0 || max0 != 0 {
++		t.Fatalf("pinFakeTCP must disable hopLoop: got %v, %v, %v", hop0, max0, err)
++	}
++	hop1, max1, err := resolveHysteria2PortHopping("10-20", false)
++	if err != nil || hop1 != 10*time.Second || max1 != 20*time.Second {
++		t.Fatalf("non-FakeTCP hopLoop changed: got %v, %v, %v", hop1, max1, err)
++	}
++
++	// dialer-proxy and realm must still be rejected.
++	dpOpt := Hysteria2Option{
++		Name:         "dp",
++		Server:       "127.0.0.1",
++		Ports:        "20000-20010",
+ 		Obfs:         "tsubasa",
+ 		ObfsPassword: "pw",
+-		Ports:        "20000-20010",
+ 	}
+-	opt1.ObfsFakeTCP = true
+-	_, err := newHysteria2TsubasaState(opt1, true)
+-	if err == nil {
+-		t.Fatal("expected obfs-faketcp with ports to be rejected")
++	dpOpt.DialerProxy = "proxy"
++	dpOpt.ObfsFakeTCP = true
++	if _, err := newHysteria2TsubasaState(dpOpt, true, []uint16{20000}); err == nil {
++		t.Fatal("expected obfs-faketcp with dialer-proxy to be rejected")
+ 	}
+-	opt2 := Hysteria2Option{
++	rlOpt := Hysteria2Option{
++		Name:         "rl",
++		Server:       "127.0.0.1",
++		Ports:        "20000-20010",
+ 		Obfs:         "tsubasa",
+ 		ObfsPassword: "pw",
+-		Ports:        "20000-20010",
+ 	}
+-	opt2.ObfsFakeTCPAuto = true
+-	_, err = newHysteria2TsubasaState(opt2, true)
+-	if err == nil {
+-		t.Fatal("expected obfs-faketcp-auto with ports to be rejected")
++	rlOpt.RealmOpts.Enable = true
++	rlOpt.ObfsFakeTCPAuto = true
++	if _, err := newHysteria2TsubasaState(rlOpt, true, []uint16{20000}); err == nil {
++		t.Fatal("expected obfs-faketcp-auto with realm to be rejected")
+ 	}
+ }
+diff --git a/adapter/outbound/hysteria2_tsubasa.go b/adapter/outbound/hysteria2_tsubasa.go
+index d0d0cb8c..248726f3 100644
+--- a/adapter/outbound/hysteria2_tsubasa.go
++++ b/adapter/outbound/hysteria2_tsubasa.go
+@@ -5,6 +5,9 @@ import (
+ 	"errors"
+ 	"net"
+ 	"net/netip"
++	"sort"
++	"strconv"
++	"strings"
+ 	"sync"
+ 
+ 	"github.com/metacubex/mihomo/component/dialer"
+@@ -37,7 +40,47 @@ type hysteria2TsubasaState struct {
+ 	opts            tsubasa.TsubasaOptions
+ }
+ 
+-func newHysteria2TsubasaState(option Hysteria2Option, useTsubasa bool) (*hysteria2TsubasaState, error) {
++func formatSampledPorts(ports []uint16, maxN int) string {
++	if maxN <= 0 || len(ports) == 0 {
++		return ""
++	}
++	seen := make(map[uint16]struct{}, len(ports))
++	unique := make([]uint16, 0, len(ports))
++	for _, p := range ports {
++		if p == 0 {
++			continue
++		}
++		if _, ok := seen[p]; ok {
++			continue
++		}
++		seen[p] = struct{}{}
++		unique = append(unique, p)
++	}
++	if len(unique) == 0 {
++		return ""
++	}
++	var chosen []uint16
++	if len(unique) <= maxN {
++		chosen = unique
++	} else if maxN == 1 {
++		sort.Slice(unique, func(i, j int) bool { return unique[i] < unique[j] })
++		chosen = []uint16{unique[0]}
++	} else {
++		sort.Slice(unique, func(i, j int) bool { return unique[i] < unique[j] })
++		chosen = make([]uint16, maxN)
++		n := len(unique)
++		for i := 0; i < maxN; i++ {
++			chosen[i] = unique[(i*(n-1))/(maxN-1)]
++		}
++	}
++	parts := make([]string, len(chosen))
++	for i, p := range chosen {
++		parts[i] = strconv.Itoa(int(p))
++	}
++	return strings.Join(parts, ",")
++}
++
++func newHysteria2TsubasaState(option Hysteria2Option, useTsubasa bool, serverPorts []uint16) (*hysteria2TsubasaState, error) {
+ 	if !useTsubasa {
+ 		return nil, nil
+ 	}
+@@ -61,10 +104,13 @@ func newHysteria2TsubasaState(option Hysteria2Option, useTsubasa bool) (*hysteri
+ 	if option.ObfsFakeTCP && option.ObfsFakeTCPAuto {
+ 		return nil, errors.New("obfs-faketcp and obfs-faketcp-auto cannot be used together")
+ 	}
+-	if option.ObfsFakeTCP {
+-		if option.Ports != "" {
+-			return nil, errors.New("obfs-faketcp cannot be used with ports (port hopping)")
++	if (option.ObfsFakeTCP || option.ObfsFakeTCPAuto) && len(serverPorts) > 0 {
++		log.Warnln("[Hysteria2] %s: port hopping (udphop) is disabled with obfs-faketcp; picking and pinning a random port from ports per connection", option.Name)
++		if tsubasaOpts.Ports == "" {
++			tsubasaOpts.Ports = formatSampledPorts(serverPorts, 64)
+ 		}
++	}
++	if option.ObfsFakeTCP {
+ 		if option.DialerProxy != "" {
+ 			return nil, errors.New("obfs-faketcp cannot be used with dialer-proxy")
+ 		}
+@@ -87,9 +133,6 @@ func newHysteria2TsubasaState(option Hysteria2Option, useTsubasa bool) (*hysteri
+ 			return tsubasa.FakeTCPWayOut(remote, iface, mark)
+ 		}
+ 	} else if option.ObfsFakeTCPAuto {
+-		if option.Ports != "" {
+-			return nil, errors.New("obfs-faketcp-auto cannot be used with ports (port hopping)")
+-		}
+ 		if option.DialerProxy != "" {
+ 			return nil, errors.New("obfs-faketcp-auto cannot be used with dialer-proxy")
+ 		}
+diff --git a/transport/hysteria/tsubasa/faketcp.go b/transport/hysteria/tsubasa/faketcp.go
+index 338e7d44..5d083c33 100644
+--- a/transport/hysteria/tsubasa/faketcp.go
++++ b/transport/hysteria/tsubasa/faketcp.go
+@@ -177,6 +177,39 @@ func tsParseFakeTCPPortRange(s string) (tsPortRange, error) {
+ 	return tsPortRange{first: uint16(p), last: uint16(p)}, nil
+ }
+ 
++const tsMaxFakeTCPBPFCheckInsns = 254
++
++func tsMergeFakeTCPServerRanges(base []uint16, extra string) ([]tsPortRange, error) {
++	extraRanges, err := tsParsePortRanges(extra)
++	if err != nil {
++		return nil, err
++	}
++	all := make([]tsPortRange, 0, len(base)+len(extraRanges))
++	for _, p := range base {
++		if p == 0 {
++			continue
++		}
++		all = append(all, tsPortRange{first: p, last: p})
++	}
++	all = append(all, extraRanges...)
++	ranges := tsCoalescePortRangesSlice(all)
++	if len(ranges) == 0 {
++		return nil, errors.New("tsubasa: faketcp server requires at least one port")
++	}
++	checkLen := 0
++	for _, r := range ranges {
++		if r.first == r.last {
++			checkLen++
++		} else {
++			checkLen += 2
++		}
++	}
++	if checkLen > tsMaxFakeTCPBPFCheckInsns {
++		return nil, errors.New("tsubasa: too many disjoint port ranges for FakeTCP filter")
++	}
++	return ranges, nil
++}
++
+ func tsMergeFakeTCPServerPorts(base []uint16, extra string) ([]uint16, error) {
+ 	parsed, err := tsParsePorts(extra)
+ 	if err != nil {
+diff --git a/transport/hysteria/tsubasa/faketcp_linux.go b/transport/hysteria/tsubasa/faketcp_linux.go
+index a8d63276..73f05ed3 100644
+--- a/transport/hysteria/tsubasa/faketcp_linux.go
++++ b/transport/hysteria/tsubasa/faketcp_linux.go
+@@ -1245,14 +1245,13 @@ type tsFakeTCPListener struct {
+ 	closeOnce sync.Once
+ }
+ 
+-func newTSFakeTCPListener(isV6 bool, bindIP netip.Addr, ports []uint16) (*tsFakeTCPListener, error) {
+-	ranges := tsCoalescePortRanges(ports)
++func newTSFakeTCPListener(isV6 bool, bindIP netip.Addr, ranges []tsPortRange) (*tsFakeTCPListener, error) {
+ 	if len(ranges) == 0 {
+ 		return nil, errors.New("tsubasa faketcp: server requires at least one port")
+ 	}
+ 	l := &tsFakeTCPListener{
+ 		isV6:      isV6,
+-		firstPort: ports[0],
++		firstPort: ranges[0].first,
+ 		recvCh:    make(chan tsFakeTCPRawItem, 4096),
+ 		readDL:    newTsDeadlineState(),
+ 		peers:     make(map[tsFakeTCPPeerKey]*tsFakeTCPTrackedPeer),
+@@ -1760,7 +1759,7 @@ func ListenFakeTCPServer(listenAddr *net.UDPAddr, portsStr string) (net.PacketCo
+ 			}
+ 		}
+ 	}
+-	ports, err := tsMergeFakeTCPServerPorts(base, portsStr)
++	ranges, err := tsMergeFakeTCPServerRanges(base, portsStr)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -1775,10 +1774,10 @@ func ListenFakeTCPServer(listenAddr *net.UDPAddr, portsStr string) (net.PacketCo
+ 	var v4, v6 *tsFakeTCPListener
+ 	var v4Err, v6Err error
+ 	if wantV4 {
+-		v4, v4Err = newTSFakeTCPListener(false, bindIP, ports)
++		v4, v4Err = newTSFakeTCPListener(false, bindIP, ranges)
+ 	}
+ 	if wantV6 {
+-		v6, v6Err = newTSFakeTCPListener(true, bindIP, ports)
++		v6, v6Err = newTSFakeTCPListener(true, bindIP, ranges)
+ 	}
+ 	if wantV4 && wantV6 {
+ 		if v4Err != nil && v6Err != nil {
+@@ -1867,17 +1866,17 @@ func ListenFakeTCPServerMulti(addrs []string, portsStr string) (net.PacketConn,
+ 			}
+ 		}
+ 	}
+-	ports, err := tsMergeFakeTCPServerPorts(base, portsStr)
++	ranges, err := tsMergeFakeTCPServerRanges(base, portsStr)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 	var v4, v6 *tsFakeTCPListener
+ 	var v4Err, v6Err error
+ 	if wantV4 {
+-		v4, v4Err = newTSFakeTCPListener(false, bindV4, ports)
++		v4, v4Err = newTSFakeTCPListener(false, bindV4, ranges)
+ 	}
+ 	if wantV6 {
+-		v6, v6Err = newTSFakeTCPListener(true, bindV6, ports)
++		v6, v6Err = newTSFakeTCPListener(true, bindV6, ranges)
+ 	}
+ 	if wantV4 && wantV6 {
+ 		if v4Err != nil && v6Err != nil {
+diff --git a/transport/hysteria/tsubasa/proto.go b/transport/hysteria/tsubasa/proto.go
+index 14ac5e83..e56dbb8f 100644
+--- a/transport/hysteria/tsubasa/proto.go
++++ b/transport/hysteria/tsubasa/proto.go
+@@ -117,6 +117,109 @@ func tsJittered(d time.Duration, spread float64) time.Duration {
+ 	return time.Duration(float64(d) * f)
+ }
+ 
++func tsCoalescePortRangesSlice(in []tsPortRange) []tsPortRange {
++	if len(in) == 0 {
++		return nil
++	}
++	cp := make([]tsPortRange, len(in))
++	copy(cp, in)
++	sort.Slice(cp, func(i, j int) bool {
++		if cp[i].first != cp[j].first {
++			return cp[i].first < cp[j].first
++		}
++		return cp[i].last < cp[j].last
++	})
++	out := make([]tsPortRange, 0, len(cp))
++	cur := cp[0]
++	for _, r := range cp[1:] {
++		if uint32(r.first) <= uint32(cur.last)+1 {
++			if r.last > cur.last {
++				cur.last = r.last
++			}
++			continue
++		}
++		out = append(out, cur)
++		cur = r
++	}
++	out = append(out, cur)
++	return out
++}
++
++func tsParsePortRanges(s string) ([]tsPortRange, error) {
++	s = strings.TrimSpace(s)
++	if s == "" {
++		return nil, nil
++	}
++	var ranges []tsPortRange
++	for _, part := range strings.Split(s, ",") {
++		part = strings.TrimSpace(part)
++		if part == "" {
++			continue
++		}
++		if idx := strings.IndexByte(part, '-'); idx >= 0 {
++			aStr := strings.TrimSpace(part[:idx])
++			bStr := strings.TrimSpace(part[idx+1:])
++			if strings.Contains(bStr, "-") {
++				return nil, fmt.Errorf("tsubasa: invalid port range %q", part)
++			}
++			first, err1 := strconv.Atoi(aStr)
++			last, err2 := strconv.Atoi(bStr)
++			if err1 != nil || err2 != nil || first < 1 || last > 65535 || first > last {
++				return nil, fmt.Errorf("tsubasa: invalid port range %q", part)
++			}
++			ranges = append(ranges, tsPortRange{first: uint16(first), last: uint16(last)})
++			continue
++		}
++		p, err := strconv.Atoi(part)
++		if err != nil || p < 1 || p > 65535 {
++			return nil, fmt.Errorf("tsubasa: invalid port %q", part)
++		}
++		ranges = append(ranges, tsPortRange{first: uint16(p), last: uint16(p)})
++	}
++	return tsCoalescePortRangesSlice(ranges), nil
++}
++
++func tsSamplePortRanges(ranges []tsPortRange, maxN int) []uint16 {
++	if len(ranges) == 0 || maxN <= 0 {
++		return nil
++	}
++	total := 0
++	for _, r := range ranges {
++		total += int(r.last) - int(r.first) + 1
++	}
++	if total == 0 {
++		return nil
++	}
++	if total <= maxN {
++		out := make([]uint16, 0, total)
++		for _, r := range ranges {
++			for p := int(r.first); p <= int(r.last); p++ {
++				out = append(out, uint16(p))
++			}
++		}
++		return out
++	}
++	if maxN == 1 {
++		return []uint16{ranges[0].first}
++	}
++	out := make([]uint16, maxN)
++	rIdx := 0
++	base := 0
++	for i := 0; i < maxN; i++ {
++		target := (i * (total - 1)) / (maxN - 1)
++		for {
++			span := int(ranges[rIdx].last) - int(ranges[rIdx].first) + 1
++			if target < base+span {
++				out[i] = uint16(int(ranges[rIdx].first) + (target - base))
++				break
++			}
++			base += span
++			rIdx++
++		}
++	}
++	return out
++}
++
+ func tsParsePorts(s string) ([]uint16, error) {
+ 	s = strings.TrimSpace(s)
+ 	if s == "" {
+@@ -124,6 +227,7 @@ func tsParsePorts(s string) ([]uint16, error) {
+ 	}
+ 	seen := make(map[uint16]struct{})
+ 	var out []uint16
++	overflow := false
+ 	for _, part := range strings.Split(s, ",") {
+ 		part = strings.TrimSpace(part)
+ 		if part == "" {
+@@ -132,11 +236,18 @@ func tsParsePorts(s string) ([]uint16, error) {
+ 		if idx := strings.IndexByte(part, '-'); idx >= 0 {
+ 			aStr := strings.TrimSpace(part[:idx])
+ 			bStr := strings.TrimSpace(part[idx+1:])
++			if strings.Contains(bStr, "-") {
++				return nil, fmt.Errorf("tsubasa: invalid port range %q", part)
++			}
+ 			first, err1 := strconv.Atoi(aStr)
+ 			last, err2 := strconv.Atoi(bStr)
+ 			if err1 != nil || err2 != nil || first < 1 || last > 65535 || first > last {
+ 				return nil, fmt.Errorf("tsubasa: invalid port range %q", part)
+ 			}
++			if overflow || last-first+1 > tsMaxPorts {
++				overflow = true
++				continue
++			}
+ 			for p := first; p <= last; p++ {
+ 				u := uint16(p)
+ 				if _, ok := seen[u]; ok {
+@@ -145,7 +256,8 @@ func tsParsePorts(s string) ([]uint16, error) {
+ 				seen[u] = struct{}{}
+ 				out = append(out, u)
+ 				if len(out) > tsMaxPorts {
+-					return nil, fmt.Errorf("tsubasa: at most %d ports supported", tsMaxPorts)
++					overflow = true
++					break
+ 				}
+ 			}
+ 			continue
+@@ -154,6 +266,9 @@ func tsParsePorts(s string) ([]uint16, error) {
+ 		if err != nil || p < 1 || p > 65535 {
+ 			return nil, fmt.Errorf("tsubasa: invalid port %q", part)
+ 		}
++		if overflow {
++			continue
++		}
+ 		u := uint16(p)
+ 		if _, ok := seen[u]; ok {
+ 			continue
+@@ -161,10 +276,17 @@ func tsParsePorts(s string) ([]uint16, error) {
+ 		seen[u] = struct{}{}
+ 		out = append(out, u)
+ 		if len(out) > tsMaxPorts {
+-			return nil, fmt.Errorf("tsubasa: at most %d ports supported", tsMaxPorts)
++			overflow = true
+ 		}
+ 	}
+-	return out, nil
++	if !overflow {
++		return out, nil
++	}
++	ranges, err := tsParsePortRanges(s)
++	if err != nil {
++		return nil, err
++	}
++	return tsSamplePortRanges(ranges, tsMaxPorts), nil
+ }
+ 
+ func tsEncodePorts(ports []uint16) []byte {
+diff --git a/transport/hysteria/tsubasa/tsubasa_audit_test.go b/transport/hysteria/tsubasa/tsubasa_audit_test.go
+index 489e20b9..91dce528 100644
+--- a/transport/hysteria/tsubasa/tsubasa_audit_test.go
++++ b/transport/hysteria/tsubasa/tsubasa_audit_test.go
+@@ -3,6 +3,7 @@ package tsubasa
+ import (
+ 	"bytes"
+ 	"encoding/binary"
++	"fmt"
+ 	"net"
+ 	"net/netip"
+ 	"strings"
+@@ -365,3 +366,59 @@ func TestPartitionFakeTCPControlFirst(t *testing.T) {
+ 		t.Fatal("control-first stable partitioning order mismatch")
+ 	}
+ }
++
++func TestParsePortsWideRangeSamplesEvenlyAndPreservesSmallOrder(t *testing.T) {
++	small, err := tsParsePorts("8443,443,8443")
++	if err != nil {
++		t.Fatalf("small tsParsePorts failed: %v", err)
++	}
++	if len(small) != 2 || small[0] != 8443 || small[1] != 443 {
++		t.Fatalf("small order not preserved: %v", small)
++	}
++
++	wide, err := tsParsePorts("20000-20500")
++	if err != nil {
++		t.Fatalf("wide tsParsePorts failed: %v", err)
++	}
++	if len(wide) != tsMaxPorts {
++		t.Fatalf("wide len=%d, want %d", len(wide), tsMaxPorts)
++	}
++	if wide[0] != 20000 || wide[len(wide)-1] != 20500 {
++		t.Fatalf("wide endpoints mismatch: first=%d last=%d", wide[0], wide[len(wide)-1])
++	}
++	for i := 1; i < len(wide); i++ {
++		if wide[i] <= wide[i-1] {
++			t.Fatalf("wide ports not strictly increasing at %d: %d <= %d", i, wide[i], wide[i-1])
++		}
++	}
++
++	full, err := tsParsePorts("1-65535")
++	if err != nil {
++		t.Fatalf("full range tsParsePorts failed: %v", err)
++	}
++	if len(full) != tsMaxPorts || full[0] != 1 || full[len(full)-1] != 65535 {
++		t.Fatalf("full range mismatch: len=%d first=%d last=%d", len(full), full[0], full[len(full)-1])
++	}
++
++	if _, err := tsParsePorts("20000-20500,bad"); err == nil {
++		t.Fatal("expected error for invalid token after overflow")
++	}
++}
++
++func TestMergeFakeTCPServerRangesWideAndBPFCap(t *testing.T) {
++	ranges, err := tsMergeFakeTCPServerRanges([]uint16{20000, 0}, "20000-20500")
++	if err != nil {
++		t.Fatalf("wide merge failed: %v", err)
++	}
++	if len(ranges) != 1 || ranges[0].first != 20000 || ranges[0].last != 20500 {
++		t.Fatalf("got ranges %+v, want [{20000 20500}]", ranges)
++	}
++
++	var parts []string
++	for p := 10000; p < 10000+255*2; p += 2 {
++		parts = append(parts, fmt.Sprintf("%d", p))
++	}
++	if _, err := tsMergeFakeTCPServerRanges(nil, strings.Join(parts, ",")); err == nil {
++		t.Fatal("expected BPF check instruction limit error for 255 disjoint single ports")
++	}
++}
+-- 
+2.55.0.windows.5
+
