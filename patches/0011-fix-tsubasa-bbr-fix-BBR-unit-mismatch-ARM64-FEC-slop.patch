@@ -1,0 +1,702 @@
+From 32b1d821cbf40ed7e345bb4bb0d48e6c90a02577 Mon Sep 17 00:00:00 2001
+From: Syncony <110027245+Syncony@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 17:02:31 +0800
+Subject: [PATCH] fix(tsubasa,bbr): fix BBR unit mismatch, ARM64 FEC slope,
+ autoWire desync, calm loss, replay order, FakeTCP batch/nonblock
+
+---
+ transport/hysteria/tsubasa/autowire.go        |  11 ++
+ transport/hysteria/tsubasa/conn.go            |  70 ++++++--
+ transport/hysteria/tsubasa/faketcp.go         |  12 ++
+ transport/hysteria/tsubasa/faketcp_linux.go   |  35 ++--
+ .../hysteria/tsubasa/faketcp_linux_test.go    |  47 +++++
+ .../hysteria/tsubasa/faketcp_pieces_linux.go  |   8 +-
+ .../hysteria/tsubasa/fec_extra_arm64_test.go  |  17 ++
+ .../hysteria/tsubasa/fec_kernel_arm64.go      |  20 ++-
+ .../hysteria/tsubasa/tsubasa_audit_test.go    | 163 ++++++++++++++++++
+ transport/tuic/congestion_v2/bbr_adaptive.go  |   4 +-
+ .../tuic/congestion_v2/bbr_audit_test.go      |  17 ++
+ 11 files changed, 366 insertions(+), 38 deletions(-)
+
+diff --git a/transport/hysteria/tsubasa/autowire.go b/transport/hysteria/tsubasa/autowire.go
+index 9b498b4e..ff71466a 100644
+--- a/transport/hysteria/tsubasa/autowire.go
++++ b/transport/hysteria/tsubasa/autowire.go
+@@ -209,6 +209,17 @@ func (a *tsAutoWire) move() tsAutoAct {
+ 	return tsActToUDP
+ }
+ 
++func (a *tsAutoWire) probeLost() {
++	a.fake = false
++	a.phase = tsAutoSteady
++	a.tried = nil
++	a.counted = false
++	a.dead = false
++	if a.rest < tsAutoFirst {
++		a.rest = tsAutoFirst
++	}
++}
++
+ func (a *tsAutoWire) nothing(trial bool) {
+ 	a.phase, a.tried = tsAutoSteady, nil
+ 	switch {
+diff --git a/transport/hysteria/tsubasa/conn.go b/transport/hysteria/tsubasa/conn.go
+index 362af7cc..76b4ead2 100644
+--- a/transport/hysteria/tsubasa/conn.go
++++ b/transport/hysteria/tsubasa/conn.go
+@@ -338,6 +338,8 @@ type tsSession struct {
+ 	sinceFlush        int
+ 	lastFlushAt       time.Time
+ 	calm              tsCalmState
++	calmMultiInit     bool
++	calmMulti         bool
+ 	peerHARQ          atomic.Bool
+ 	peerZeroRepair    atomic.Bool
+ 	peerCalm          atomic.Bool
+@@ -1772,9 +1774,10 @@ func (s *tsSession) closePath(path uint8) {
+ 	}
+ }
+ 
+-func (s *tsSession) calmArrived() (got, of, rebuilt uint64) {
++func (s *tsSession) calmArrived() (got, of, rebuilt uint64, multi bool) {
+ 	s.recvMu.Lock()
+-	if s.multi.Load() {
++	multi = s.multi.Load()
++	if multi {
+ 		got, of = s.useGot, s.useOf
+ 	} else {
+ 		got = s.recvPath[0].pkts
+@@ -1782,7 +1785,17 @@ func (s *tsSession) calmArrived() (got, of, rebuilt uint64) {
+ 	}
+ 	s.recvMu.Unlock()
+ 	rebuilt = s.dec.rebuiltCount()
+-	return got, of, rebuilt
++	return got, of, rebuilt, multi
++}
++
++func (s *tsSession) lookCalmLocked(got, of, rebuilt uint64, multi bool, now time.Time) int {
++	if s.calmMultiInit && s.calmMulti != multi {
++		s.calm.got, s.calm.of, s.calm.rebuilt = got, of, rebuilt
++		s.calm.judging = false
++	}
++	s.calmMultiInit = true
++	s.calmMulti = multi
++	return s.calm.look(got, of, rebuilt, now, 2*tsFECMaxHold+10*time.Millisecond, s.fecTarget)
+ }
+ 
+ func (s *tsSession) calmStirred() bool {
+@@ -1796,10 +1809,10 @@ func (s *tsSession) calmStirred() bool {
+ 	}
+ 	was := s.calm.level
+ 	s.fecMu.Unlock()
+-	got, of, rebuilt := s.calmArrived()
++	got, of, rebuilt, multi := s.calmArrived()
+ 	now := s.enc.nowFn()
+ 	s.fecMu.Lock()
+-	lvl := s.calm.look(got, of, rebuilt, now, 2*tsFECMaxHold+10*time.Millisecond, s.fecTarget)
++	lvl := s.lookCalmLocked(got, of, rebuilt, multi, now)
+ 	s.fecMu.Unlock()
+ 	return was > tsCalmNone && lvl == tsCalmNone
+ }
+@@ -1827,11 +1840,11 @@ func (s *tsSession) encodeFecCfg() (tsOutPacket, bool) {
+ 	} else if k > fecMaxGenK {
+ 		k = fecMaxGenK
+ 	}
+-	got, of, rebuilt := s.calmArrived()
++	got, of, rebuilt, multi := s.calmArrived()
+ 	level := tsCalmNone
+ 	if s.fecMin <= 1 {
+ 		s.fecMu.Lock()
+-		level = s.calm.look(got, of, rebuilt, s.enc.nowFn(), 2*tsFECMaxHold+10*time.Millisecond, s.fecTarget)
++		level = s.lookCalmLocked(got, of, rebuilt, multi, s.enc.nowFn())
+ 		s.fecMu.Unlock()
+ 	}
+ 	p := 0.0
+@@ -1897,6 +1910,10 @@ func (s *tsSession) deliverInner(inner []byte) ([]byte, bool) {
+ }
+ 
+ func (s *tsSession) handleDecoded(plain []byte, srcAddr net.Addr, sendFn func(path uint8, wire []byte)) [][]byte {
++	return s.handleDecodedWithAccept(plain, srcAddr, nil, sendFn)
++}
++
++func (s *tsSession) handleDecodedWithAccept(plain []byte, srcAddr net.Addr, onAccept func(), sendFn func(path uint8, wire []byte)) [][]byte {
+ 	if len(plain) < tsFrameHdrLen {
+ 		return nil
+ 	}
+@@ -1948,8 +1965,13 @@ func (s *tsSession) handleDecoded(plain []byte, srcAddr net.Addr, sendFn func(pa
+ 			pr.calmPkts++
+ 			s.useGot++
+ 		}
++	} else if s.multi.Load() {
++		pr.calmInit = false
+ 	}
+ 	s.recvMu.Unlock()
++	if onAccept != nil {
++		onAccept()
++	}
+ 
+ 	s.lastSeenNs.Store(now.UnixNano())
+ 	s.firstHeard.Store(true)
+@@ -2414,6 +2436,7 @@ type tsClientPacketConn struct {
+ 	wakeCh       chan struct{}
+ 	once         sync.Once
+ 
++	autoMu          sync.Mutex
+ 	auto            *tsAutoWire
+ 	dialFakeTCPPath func(net.Addr) (net.PacketConn, error)
+ 	reservedPath    int
+@@ -3051,6 +3074,11 @@ func (c *tsClientPacketConn) stopFakeTCPProbe() {
+ 	c.sess.pathMu.Unlock()
+ 	c.sess.useApart.Store(false)
+ 	c.sess.activeFakeTCP.Store(false)
++	c.autoMu.Lock()
++	if c.auto != nil && (c.auto.fake || c.auto.phase != tsAutoSteady) {
++		c.auto.probeLost()
++	}
++	c.autoMu.Unlock()
+ }
+ 
+ func (c *tsClientPacketConn) applyAutoAct(act tsAutoAct) {
+@@ -3060,6 +3088,17 @@ func (c *tsClientPacketConn) applyAutoAct(act tsAutoAct) {
+ 	case tsActStopProbe:
+ 		c.stopFakeTCPProbe()
+ 	case tsActToFakeTCP:
++		c.connMu.RLock()
++		hasApart := c.conns[tsApartPath] != nil
++		c.connMu.RUnlock()
++		if !hasApart || !c.probeUp.Load() {
++			c.autoMu.Lock()
++			if c.auto != nil {
++				c.auto.probeLost()
++			}
++			c.autoMu.Unlock()
++			return
++		}
+ 		c.sess.pathMu.Lock()
+ 		c.sess.steadySwitchAt = time.Now()
+ 		c.sess.pathMu.Unlock()
+@@ -3098,6 +3137,7 @@ func (c *tsClientPacketConn) autoWireLoop() {
+ 			apartRecv := c.sess.recvPath[tsApartPath].pkts
+ 			c.sess.recvMu.Unlock()
+ 			bytes := c.appBytes.Load()
++			c.autoMu.Lock()
+ 			act := c.auto.step(tsAutoIn{
+ 				bytes:   bytes,
+ 				streams: bytes,
+@@ -3108,6 +3148,7 @@ func (c *tsClientPacketConn) autoWireLoop() {
+ 				back:    back,
+ 				probeUp: c.probeUp.Load() && apartRecv > c.apartRecvBase.Load(),
+ 			})
++			c.autoMu.Unlock()
+ 			if act != tsActNone {
+ 				c.applyAutoAct(act)
+ 			}
+@@ -4385,7 +4426,6 @@ func (s *tsServerPacketConn) readLoop(sockIdx int, conn net.PacketConn) {
+ 		if path >= tsMaxPaths {
+ 			return false, true
+ 		}
+-		s.noteVia(srcAddr, sockIdx, true)
+ 		sid := binary.BigEndian.Uint32(plain[1:5])
+ 		if sid == 0 {
+ 			return false, true
+@@ -4422,13 +4462,15 @@ func (s *tsServerPacketConn) readLoop(sockIdx int, conn net.PacketConn) {
+ 			s.mu.Unlock()
+ 		}
+ 
+-		sess.setPathSock(path, sockIdx, isFT)
+-		if isFT {
+-			if mp, ok := conn.(interface{ PeerMSS(net.Addr) int }); ok {
+-				sess.clampFakeTCPMSS(mp.PeerMSS(srcAddr))
++		pkts := sess.handleDecodedWithAccept(plain, srcAddr, func() {
++			s.noteVia(srcAddr, sockIdx, true)
++			sess.setPathSock(path, sockIdx, isFT)
++			if isFT {
++				if mp, ok := conn.(interface{ PeerMSS(net.Addr) int }); ok {
++					sess.clampFakeTCPMSS(mp.PeerMSS(srcAddr))
++				}
+ 			}
+-		}
+-		pkts := sess.handleDecoded(plain, srcAddr, func(p uint8, wire []byte) {
++		}, func(p uint8, wire []byte) {
+ 			s.sendSessionPath(sess, p, wire)
+ 		})
+ 		sess.addrMu.RLock()
+diff --git a/transport/hysteria/tsubasa/faketcp.go b/transport/hysteria/tsubasa/faketcp.go
+index 5d083c33..a3e8155e 100644
+--- a/transport/hysteria/tsubasa/faketcp.go
++++ b/transport/hysteria/tsubasa/faketcp.go
+@@ -76,6 +76,18 @@ func (d *tsDualInputConn) isFakeTCPConn() bool {
+ 	return IsFakeTCPPacketConn(d.extra)
+ }
+ 
++func (d *tsDualInputConn) Close() error {
++	err1 := d.PacketConn.Close()
++	var err2 error
++	if d.extra != nil {
++		err2 = d.extra.Close()
++	}
++	if err1 != nil {
++		return err1
++	}
++	return err2
++}
++
+ // CombineServerConns pairs a primary UDP PacketConn with an extra FakeTCP
+ // listener so WrapServerPacketConnTsubasa serves both simultaneously.
+ func CombineServerConns(primary, extra net.PacketConn) net.PacketConn {
+diff --git a/transport/hysteria/tsubasa/faketcp_linux.go b/transport/hysteria/tsubasa/faketcp_linux.go
+index 73f05ed3..f1f7f793 100644
+--- a/transport/hysteria/tsubasa/faketcp_linux.go
++++ b/transport/hysteria/tsubasa/faketcp_linux.go
+@@ -489,6 +489,24 @@ func (s *tsFakeTCPRawSock) sendV6(pkt []byte, dstIP [16]byte) error {
+ 	return syscall.Sendto(s.fd, pkt, syscall.MSG_DONTWAIT, &syscall.SockaddrInet6{Addr: dstIP, Port: 0})
+ }
+ 
++func tsFakeTCPNextBatchLen(rem [][]byte, piecesAvail bool) int {
++	n := len(rem)
++	if piecesAvail && n > tsFakeTCPPieceMin {
++		// Stop before the next contiguous GSO-eligible run so leading control
++		// packets do not prevent coalescing the rest of the batch.
++		for k := 1; k+tsFakeTCPPieceMin <= n; k++ {
++			if tsFakeTCPAlike(rem[k:]) >= tsFakeTCPPieceMin {
++				n = k
++				break
++			}
++		}
++	}
++	if n > tsFakeTCPMaxRun {
++		n = tsFakeTCPMaxRun
++	}
++	return n
++}
++
+ func (s *tsFakeTCPRawSock) sendRun(ep *tsFakeTCPEndpoint, peer netip.AddrPort, localIP6 [16]byte, data [][]byte, joined bool) (int, error) {
+ 	s.closeMu.RLock()
+ 	defer s.closeMu.RUnlock()
+@@ -499,10 +517,11 @@ func (s *tsFakeTCPRawSock) sendRun(ep *tsFakeTCPEndpoint, peer netip.AddrPort, l
+ 	}
+ 	tsPartitionFakeTCPControlFirst(data)
+ 	var hdrs [tsFakeTCPMaxRun][tsFakeTCPHdrMost]byte
++	piecesAvail := joined && s.pieces != nil
+ 	sent := 0
+ 	for sent < len(data) {
+ 		rem := data[sent:]
+-		if joined && s.pieces != nil && len(rem) >= tsFakeTCPPieceMin {
++		if piecesAvail && len(rem) >= tsFakeTCPPieceMin {
+ 			if alike := tsFakeTCPAlike(rem); alike >= tsFakeTCPPieceMin {
+ 				n, err := s.pieces.send(ep, peer, localIP6, rem[:alike])
+ 				sent += n
+@@ -512,20 +531,10 @@ func (s *tsFakeTCPRawSock) sendRun(ep *tsFakeTCPEndpoint, peer netip.AddrPort, l
+ 				if n > 0 {
+ 					continue
+ 				}
++				piecesAvail = false
+ 			}
+ 		}
+-		batch := rem
+-		if joined && s.pieces != nil && len(rem) > tsFakeTCPPieceMin {
+-			for k := 1; k+tsFakeTCPPieceMin <= len(rem); k++ {
+-				if tsFakeTCPAlike(rem[k:]) >= tsFakeTCPPieceMin {
+-					batch = rem[:k]
+-					break
+-				}
+-			}
+-		}
+-		if len(batch) > tsFakeTCPMaxRun {
+-			batch = batch[:tsFakeTCPMaxRun]
+-		}
++		batch := rem[:tsFakeTCPNextBatchLen(rem, piecesAvail)]
+ 		hlen := ep.sealHeaders(hdrs[:len(batch)], batch, joined)
+ 		if hlen == 0 {
+ 			if ep.isClosed() {
+diff --git a/transport/hysteria/tsubasa/faketcp_linux_test.go b/transport/hysteria/tsubasa/faketcp_linux_test.go
+index 947419e5..7a944720 100644
+--- a/transport/hysteria/tsubasa/faketcp_linux_test.go
++++ b/transport/hysteria/tsubasa/faketcp_linux_test.go
+@@ -3,11 +3,13 @@
+ package tsubasa
+ 
+ import (
++	"bytes"
+ 	"errors"
+ 	"net"
+ 	"net/netip"
+ 	"syscall"
+ 	"testing"
++	"time"
+ 	"unsafe"
+ 
+ 	"golang.org/x/sys/unix"
+@@ -57,3 +59,48 @@ func TestSendmmsgRawErrorReturnsZero(t *testing.T) {
+ 		t.Fatalf("expected n=0 on sendmmsg error, got n=%d", n)
+ 	}
+ }
++
++func TestFakeTCPNextBatchLenWithoutPieces(t *testing.T) {
++	rem := make([][]byte, 16)
++	for i := range rem {
++		rem[i] = tsFakeTCPWrapRecord(nil, bytes.Repeat([]byte{byte(i + 1)}, 1000))
++	}
++	if got := tsFakeTCPNextBatchLen(rem, true); got != 1 {
++		t.Fatalf("with piecesAvail=true expected cut at 1, got %d", got)
++	}
++	if got := tsFakeTCPNextBatchLen(rem, false); got != 16 {
++		t.Fatalf("with piecesAvail=false expected full batch 16, got %d", got)
++	}
++}
++
++func TestSendmmsgRawNonBlocking(t *testing.T) {
++	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM, 0)
++	if err != nil {
++		t.Fatalf("Socketpair failed: %v", err)
++	}
++	defer unix.Close(fds[0])
++	defer unix.Close(fds[1])
++	_ = unix.SetsockoptInt(fds[0], unix.SOL_SOCKET, unix.SO_SNDBUF, 4096)
++
++	payload := make([]byte, 1024)
++	for i := 0; i < 4096; i++ {
++		if err := unix.Send(fds[0], payload, unix.MSG_DONTWAIT); errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
++			break
++		}
++	}
++
++	var hdrs [1][tsFakeTCPHdrMost]byte
++	done := make(chan error, 1)
++	go func() {
++		_, e := tsSendmmsgRaw(fds[0], false, netip.MustParseAddr("127.0.0.1"), hdrs[:], tsFakeTCPIPv4HdrLen+tsFakeTCPHdrLen, [][]byte{payload})
++		done <- e
++	}()
++	select {
++	case e := <-done:
++		if !errors.Is(e, unix.EAGAIN) && !errors.Is(e, unix.EWOULDBLOCK) {
++			t.Fatalf("expected EAGAIN/EWOULDBLOCK on full socket, got %v", e)
++		}
++	case <-time.After(500 * time.Millisecond):
++		t.Fatal("tsSendmmsgRaw blocked instead of returning EAGAIN/EWOULDBLOCK")
++	}
++}
+diff --git a/transport/hysteria/tsubasa/faketcp_pieces_linux.go b/transport/hysteria/tsubasa/faketcp_pieces_linux.go
+index 955bf651..41c69f68 100644
+--- a/transport/hysteria/tsubasa/faketcp_pieces_linux.go
++++ b/transport/hysteria/tsubasa/faketcp_pieces_linux.go
+@@ -189,9 +189,9 @@ func (p *tsFakeTCPPieces) piece(w tsFakeTCPWay, hdr []byte, data [][]byte) bool
+ 	pb[0], pb[1] = byte(proto>>8), byte(proto)
+ 	protoBE := *(*uint16)(unsafe.Pointer(&pb[0]))
+ 	to := &unix.SockaddrLinklayer{Protocol: protoBE, Ifindex: w.dev}
+-	_, err := unix.SendmsgBuffers(p.frames, bufs, nil, to, 0)
++	_, err := unix.SendmsgBuffers(p.frames, bufs, nil, to, unix.MSG_DONTWAIT)
+ 	switch err {
+-	case nil, unix.ENOBUFS, unix.ENETDOWN, unix.ENXIO:
++	case nil, unix.EAGAIN, unix.ENOBUFS, unix.ENETDOWN, unix.ENXIO:
+ 		return true
+ 	}
+ 	_ = unix.Close(p.frames)
+@@ -206,7 +206,7 @@ func (p *tsFakeTCPPieces) last(hdr, data []byte, to netip.Addr) (tsFakeTCPWay, b
+ 	} else {
+ 		at = &unix.SockaddrInet4{Addr: to.As4()}
+ 	}
+-	if _, err := unix.SendmsgBuffers(p.ip, [][]byte{hdr, data}, nil, at, 0); err != nil {
++	if _, err := unix.SendmsgBuffers(p.ip, [][]byte{hdr, data}, nil, at, unix.MSG_DONTWAIT); err != nil {
+ 		return tsFakeTCPWay{}, false, err
+ 	}
+ 	for {
+@@ -315,7 +315,7 @@ func tsSendmmsgRaw(fd int, isV6 bool, peer netip.Addr, hdrs [][tsFakeTCPHdrMost]
+ 			uintptr(fd),
+ 			uintptr(unsafe.Pointer(&msgs[0])),
+ 			uintptr(n),
+-			0,
++			uintptr(unix.MSG_DONTWAIT),
+ 			0,
+ 			0,
+ 		)
+diff --git a/transport/hysteria/tsubasa/fec_extra_arm64_test.go b/transport/hysteria/tsubasa/fec_extra_arm64_test.go
+index 104cb303..01d65cae 100644
+--- a/transport/hysteria/tsubasa/fec_extra_arm64_test.go
++++ b/transport/hysteria/tsubasa/fec_extra_arm64_test.go
+@@ -3,8 +3,10 @@
+ package tsubasa
+ 
+ import (
++	"math"
+ 	"math/rand"
+ 	"testing"
++	"time"
+ )
+ 
+ func TestExtraArm64SumKernels(t *testing.T) {
+@@ -71,3 +73,18 @@ func TestExtraArm64SumKernels(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func TestFecArmCrossover(t *testing.T) {
++	if got := fecArmCrossover(5, 32, 1000*time.Nanosecond, 2000*time.Nanosecond, 500*time.Nanosecond, 3200*time.Nanosecond); got != 13 {
++		t.Fatalf("expected crossover 13 when pmull scales faster, got %d", got)
++	}
++	if got := fecArmCrossover(5, 32, 1000*time.Nanosecond, 4000*time.Nanosecond, 500*time.Nanosecond, 3200*time.Nanosecond); got != math.MaxInt {
++		t.Fatalf("expected MaxInt when pmull strictly slower, got %d", got)
++	}
++	if got := fecArmCrossover(5, 32, 200*time.Nanosecond, 3500*time.Nanosecond, 500*time.Nanosecond, 3200*time.Nanosecond); got != math.MaxInt {
++		t.Fatalf("expected MaxInt when pmull scales worse, got %d", got)
++	}
++	if got := fecArmCrossover(5, 32, 400*time.Nanosecond, 1000*time.Nanosecond, 500*time.Nanosecond, 3200*time.Nanosecond); got != 5 {
++		t.Fatalf("expected few (5) when pmull strictly faster, got %d", got)
++	}
++}
+diff --git a/transport/hysteria/tsubasa/fec_kernel_arm64.go b/transport/hysteria/tsubasa/fec_kernel_arm64.go
+index f91e4a68..2d257d46 100644
+--- a/transport/hysteria/tsubasa/fec_kernel_arm64.go
++++ b/transport/hysteria/tsubasa/fec_kernel_arm64.go
+@@ -113,15 +113,25 @@ func fecArmCalibrate(pmull *fecKernel) int {
+ 	aMany := timeIt(pmull, many)
+ 	bFew := timeIt(&table, few)
+ 	bMany := timeIt(&table, many)
+-	gain := (aMany - aFew) - (bMany - bFew)
++	return fecArmCrossover(few, many, aFew, aMany, bFew, bMany)
++}
++
++func fecArmCrossover(few, many int, aFew, aMany, bFew, bMany time.Duration) int {
++	gain := (bMany - bFew) - (aMany - aFew)
+ 	if gain <= 0 {
++		if aFew < bFew && aMany < bMany {
++			return few
++		}
+ 		return math.MaxInt
+ 	}
+-	v := few + 1 + int((bFew-aFew)*time.Duration(many-few)/gain)
+-	if v < few {
+-		v = few
++	if aFew <= bFew {
++		return few
++	}
++	k := few + 1 + int((aFew-bFew)*time.Duration(many-few)/gain)
++	if k < few {
++		return few
+ 	}
+-	return v
++	return k
+ }
+ 
+ type fecSumRoom struct {
+diff --git a/transport/hysteria/tsubasa/tsubasa_audit_test.go b/transport/hysteria/tsubasa/tsubasa_audit_test.go
+index 91dce528..1086c901 100644
+--- a/transport/hysteria/tsubasa/tsubasa_audit_test.go
++++ b/transport/hysteria/tsubasa/tsubasa_audit_test.go
+@@ -422,3 +422,166 @@ func TestMergeFakeTCPServerRangesWideAndBPFCap(t *testing.T) {
+ 		t.Fatal("expected BPF check instruction limit error for 255 disjoint single ports")
+ 	}
+ }
++
++func TestFakeTCPAutoProbeLostPreventsDeadSwitch(t *testing.T) {
++	conn0 := newFakePktConn(40000)
++	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 443}
++	raw, err := WrapClientPacketConnTsubasa([]net.PacketConn{conn0}, remote, TsubasaOptions{
++		Password:    "pw",
++		FakeTCPAuto: true,
++		DialFakeTCPPath: func(net.Addr) (net.PacketConn, error) {
++			return newFakePktConn(40015), nil
++		},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	c := raw.(*tsClientPacketConn)
++	defer c.Close()
++
++	c.autoMu.Lock()
++	c.auto.phase = tsAutoConfirm
++	c.auto.fake = false
++	c.auto.tried = []tsAutoTick{{bytes: 1000, rtt: 50 * time.Millisecond}}
++	c.auto.age = 1
++	c.autoMu.Unlock()
++	c.probeUp.Store(true)
++
++	c.stopFakeTCPProbe()
++	c.autoMu.Lock()
++	phase, fake := c.auto.phase, c.auto.fake
++	c.autoMu.Unlock()
++	if phase != tsAutoSteady || fake {
++		t.Fatalf("expected auto reset to steady/UDP on stopFakeTCPProbe, got phase=%d fake=%v", phase, fake)
++	}
++
++	c.applyAutoAct(tsActToFakeTCP)
++	if c.sess.useApart.Load() || c.sess.activeFakeTCP.Load() {
++		t.Fatalf("applyAutoAct(tsActToFakeTCP) must not enable dead FakeTCP path: useApart=%v activeFakeTCP=%v",
++			c.sess.useApart.Load(), c.sess.activeFakeTCP.Load())
++	}
++}
++
++func TestCalmNoPhantomLossAfterIdleKeepalives(t *testing.T) {
++	cr, err := newTsCrypto("pw")
++	if err != nil {
++		t.Fatal(err)
++	}
++	s := newTsSession(21, false, cr, true, 8, 1, 0.001, tsWindow{}, 1200)
++	s.multi.Store(true)
++	src := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 45000}
++
++	sendData := func(seq uint32) {
++		body := make([]byte, tsDataBodyHdr+4)
++		binary.BigEndian.PutUint16(body[0:2], 4)
++		copy(body[2:], "data")
++		plain := make([]byte, tsFrameHdrLen+len(body))
++		tsEncodeHeader(plain, tsFrameData, 21, 0, seq)
++		copy(plain[tsFrameHdrLen:], body)
++		s.handleDecoded(plain, src, func(uint8, []byte) {})
++	}
++	sendKA := func(seq uint32) {
++		plain := make([]byte, tsFrameHdrLen)
++		tsEncodeHeader(plain, tsFrameKeepalive, 21, 0, seq)
++		s.handleDecoded(plain, src, func(uint8, []byte) {})
++	}
++
++	for seq := uint32(1); seq <= 5; seq++ {
++		sendData(seq)
++	}
++	s.recvMu.Lock()
++	s.dataAt[0] = time.Now().Add(-4 * time.Second)
++	s.recvMu.Unlock()
++	for seq := uint32(6); seq <= 15; seq++ {
++		sendKA(seq)
++	}
++	sendData(16)
++
++	s.recvMu.Lock()
++	got, of := s.useGot, s.useOf
++	s.recvMu.Unlock()
++	if got != of {
++		t.Fatalf("phantom loss after idle keepalives: got=%d of=%d (loss=%d)", got, of, of-got)
++	}
++}
++
++func TestHandleDecodedWithAcceptSkipsReplay(t *testing.T) {
++	cr, err := newTsCrypto("pw")
++	if err != nil {
++		t.Fatal(err)
++	}
++	s := newTsSession(22, false, cr, false, 1, 1, 0.01, tsWindow{}, 1200)
++	src := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 46000}
++
++	makeFrame := func(seq uint32) []byte {
++		plain := make([]byte, tsFrameHdrLen)
++		tsEncodeHeader(plain, tsFrameKeepalive, 22, 0, seq)
++		return plain
++	}
++
++	s.handleDecodedWithAccept(makeFrame(1), src, func() { s.setPathSock(0, 0, false) }, func(uint8, []byte) {})
++	s.handleDecodedWithAccept(makeFrame(2), src, func() { s.setPathSock(0, 1, true) }, func(uint8, []byte) {})
++	if sock, ft := s.pathSockFor(0); sock != 1 || !ft || !s.activeFakeTCP.Load() {
++		t.Fatalf("expected sock=1 ft=true activeFakeTCP=true after seq 2, got sock=%d ft=%v active=%v", sock, ft, s.activeFakeTCP.Load())
++	}
++
++	// Replay seq 1 claiming sock=0 / UDP: onAccept must NOT run.
++	s.handleDecodedWithAccept(makeFrame(1), src, func() { s.setPathSock(0, 0, false) }, func(uint8, []byte) {})
++	if sock, ft := s.pathSockFor(0); sock != 1 || !ft || !s.activeFakeTCP.Load() {
++		t.Fatalf("replayed packet mutated session state: sock=%d ft=%v active=%v", sock, ft, s.activeFakeTCP.Load())
++	}
++}
++
++func TestCombineServerConnsCloseClosesBoth(t *testing.T) {
++	c1 := newFakePktConn(50001)
++	c2 := newFakePktConn(50002)
++	combined := CombineServerConns(c1, c2)
++	if err := combined.Close(); err != nil {
++		t.Fatalf("combined Close returned error: %v", err)
++	}
++	select {
++	case <-c1.closed:
++	default:
++		t.Fatal("primary conn was not closed")
++	}
++	select {
++	case <-c2.closed:
++	default:
++		t.Fatal("extra conn was not closed")
++	}
++}
++
++func TestCalmNoPhantomLossOnMultiModeFlip(t *testing.T) {
++	cr, err := newTsCrypto("pw")
++	if err != nil {
++		t.Fatal(err)
++	}
++	s := newTsSession(23, false, cr, true, 8, 1, 0.001, tsWindow{}, 1200)
++	base := s.calm.base(s.fecTarget)
++	s.recvMu.Lock()
++	s.recvPath[0].pkts = 100
++	s.recvPath[0].high = 105 // historical loss on path 0
++	s.useGot = 2
++	s.useOf = 2
++	s.recvMu.Unlock()
++	s.multi.Store(true)
++	s.fecMu.Lock()
++	s.calm.level = tsCalmWide
++	s.calm.got = 2
++	s.calm.of = 2
++	s.calm.bare = base
++	s.calm.wide = base
++	s.calm.clean = base - 10
++	s.fecMu.Unlock()
++
++	_, _ = s.encodeFecCfg()
++	s.multi.Store(false)
++	_, _ = s.encodeFecCfg()
++
++	s.fecMu.Lock()
++	lvl, bare := s.calm.level, s.calm.bare
++	s.fecMu.Unlock()
++	if lvl != tsCalmWide || bare != base {
++		t.Fatalf("multi mode flip charged historical loss: level=%d (want %d) bare=%d (want %d)", lvl, tsCalmWide, bare, base)
++	}
++}
+diff --git a/transport/tuic/congestion_v2/bbr_adaptive.go b/transport/tuic/congestion_v2/bbr_adaptive.go
+index 331d7f37..bfbacc95 100644
+--- a/transport/tuic/congestion_v2/bbr_adaptive.go
++++ b/transport/tuic/congestion_v2/bbr_adaptive.go
+@@ -1141,7 +1141,7 @@ func (b *bbrSender) asKnownRound(f bbrPhaseFate, dSec float64) bool {
+ 		in = 1
+ 	}
+ 	expect := all * in
+-	if bwBytes := float64(b.bandwidthEstimate()) * dSec; bwBytes > 0 && bwBytes < expect {
++	if bwBytes := float64(b.bandwidthEstimate()) / float64(BytesPerSecond) * dSec; bwBytes > 0 && bwBytes < expect {
+ 		expect = bwBytes
+ 	}
+ 	return f.delivered >= bbrAlikeShare*expect
+@@ -1150,7 +1150,7 @@ func (b *bbrSender) asKnownRound(f bbrPhaseFate, dSec float64) bool {
+ func (b *bbrSender) sustainedBandwidth() Bandwidth {
+ 	bw := b.bandwidthEstimate()
+ 	if b.givesBW > 0 {
+-		g := Bandwidth(b.givesBW)
++		g := Bandwidth(b.givesBW * float64(BytesPerSecond))
+ 		if g < bw || bw == 0 {
+ 			return g
+ 		}
+diff --git a/transport/tuic/congestion_v2/bbr_audit_test.go b/transport/tuic/congestion_v2/bbr_audit_test.go
+index 3d134bdd..cbac9696 100644
+--- a/transport/tuic/congestion_v2/bbr_audit_test.go
++++ b/transport/tuic/congestion_v2/bbr_audit_test.go
+@@ -119,3 +119,20 @@ func TestBrutalAuditGuards(t *testing.T) {
+ 		t.Fatalf("expected drop-tail burst policer cap <1MB/s, got cap=%f rate=%d", b2.burstCapBps, b2.pacingRate())
+ 	}
+ }
++
++func TestBbrBandwidthUnitsInSustainedAndAsKnown(t *testing.T) {
++	b := NewBbrSender(1200, 32, ProfileStandard)
++	b.maxBandwidth.Reset(10_000_000*BytesPerSecond, 1)
++	b.givesBW = 8_000_000 // 8 MB/s in bytes/sec
++	if got := b.sustainedBandwidth(); got != 8_000_000*BytesPerSecond {
++		t.Fatalf("sustainedBandwidth() = %d, want %d", got, 8_000_000*BytesPerSecond)
++	}
++
++	b2 := NewBbrSender(1200, 32, ProfileStandard)
++	b2.maxBandwidth.Reset(1_000_000*BytesPerSecond, 1) // 1 MB/s -> 50 KB in 50 ms
++	b2.bwPeakIn = 1.0
++	f := bbrPhaseFate{delivered: 40_000, lost: 160_000}
++	if !b2.asKnownRound(f, 0.05) {
++		t.Fatal("expected asKnownRound to clamp expectation using bandwidthEstimate()/BytesPerSecond * dSec")
++	}
++}
+-- 
+2.55.0.windows.5
+

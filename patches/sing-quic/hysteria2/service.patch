@@ -14,7 +14,7 @@ index 3bb79c4..8bf624d 100644
  	if quicConfig.InitialStreamReceiveWindow == 0 {
  		quicConfig.InitialStreamReceiveWindow = DefaultStreamReceiveWindow
 diff --git a/hysteria2/service.go b/hysteria2/service.go
-index 162fb49..f9e4bfe 100644
+index 162fb49..a53f2d3 100644
 --- a/hysteria2/service.go
 +++ b/hysteria2/service.go
 @@ -44,6 +44,7 @@ type ServiceOptions struct {
@@ -66,6 +66,15 @@ index 162fb49..f9e4bfe 100644
  		quicConn = NewGeckoConn(quicConn, []byte(s.geckoPassword), s.geckoMinPacketSize, s.geckoMaxPacketSize)
  	} else if s.salamanderPassword != "" {
  		quicConn = NewSalamanderConn(quicConn, []byte(s.salamanderPassword))
+@@ -243,7 +253,7 @@ func (s *Service[U]) handleConnection(connection *quic.Conn) {
+ 		StreamDispatcher: session.dispatchStream,
+ 	}
+ 	_ = httpServer.ServeQUICConn(connection)
+-	_ = connection.CloseWithError(0, "")
++	session.closeWithError(os.ErrClosed)
+ }
+ 
+ type serverSession[U comparable] struct {
 @@ -253,6 +263,7 @@ type serverSession[U comparable] struct {
  	connAccess    sync.Mutex
  	connDone      chan struct{}
@@ -86,35 +95,219 @@ index 162fb49..f9e4bfe 100644
  			protocol.AuthResponseToHeader(w.Header(), protocol.AuthResponse{
  				UDPEnabled: !s.udpDisabled,
  				Rx:         s.receiveBPS,
-@@ -276,8 +290,6 @@ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+@@ -276,14 +290,24 @@ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
  			s.masqueradeHandler.ServeHTTP(w, r)
  			return
  		}
 -		s.authUser = user
 -		s.authenticated = true
- 		var rxAuto bool
+-		var rxAuto bool
  		if s.receiveBPS > 0 && s.ignoreClientBandwidth && request.Rx == 0 {
  			s.logger.Debug("process connection from ", r.RemoteAddr, ": BBR disabled by server")
-@@ -295,6 +307,10 @@ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 			s.masqueradeHandler.ServeHTTP(w, r)
+ 			return
+-		} else if !(s.receiveBPS == 0 && s.ignoreClientBandwidth) && request.Rx > 0 {
++		}
++		s.authMu.Lock()
++		if s.authenticated {
++			s.authMu.Unlock()
++			protocol.AuthResponseToHeader(w.Header(), protocol.AuthResponse{
++				UDPEnabled: !s.udpDisabled,
++				Rx:         s.receiveBPS,
++				RxAuto:     s.receiveBPS == 0 && s.ignoreClientBandwidth,
++			})
++			w.WriteHeader(protocol.StatusAuthOK)
++			return
++		}
++		var rxAuto bool
++		if !(s.receiveBPS == 0 && s.ignoreClientBandwidth) && request.Rx > 0 {
+ 			rx := request.Rx
+ 			if s.sendBPS > 0 && rx > s.sendBPS {
+ 				rx = s.sendBPS
+@@ -295,6 +319,9 @@ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
  			}
  			rxAuto = true
  		}
-+		s.authMu.Lock()
 +		s.authUser = user
 +		s.authenticated = true
 +		s.authMu.Unlock()
  		protocol.AuthResponseToHeader(w.Header(), protocol.AuthResponse{
  			UDPEnabled: !s.udpDisabled,
  			Rx:         s.receiveBPS,
-@@ -319,7 +335,10 @@ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+@@ -319,14 +346,18 @@ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
  }
  
  func (s *serverSession[U]) dispatchStream(frameType http3.FrameType, stream *quic.Stream, err error) (bool, error) {
 -	if !s.authenticated || err != nil {
 +	s.authMu.RLock()
 +	authed := s.authenticated
++	user := s.authUser
 +	s.authMu.RUnlock()
 +	if !authed || err != nil {
  		return false, nil
  	}
  	if frameType != protocol.FrameTypeTCPRequest {
+ 		return false, nil
+ 	}
+ 	go func() {
+-		hErr := s.handleStream(stream)
++		hErr := s.handleStream(stream, user)
+ 		stream.CancelRead(0)
+ 		stream.Close()
+ 		if hErr != nil {
+@@ -338,12 +369,12 @@ func (s *serverSession[U]) dispatchStream(frameType http3.FrameType, stream *qui
+ 	return true, nil
+ }
+ 
+-func (s *serverSession[U]) handleStream(stream *quic.Stream) error {
++func (s *serverSession[U]) handleStream(stream *quic.Stream, user U) error {
+ 	destinationString, err := protocol.ReadTCPRequest(stream)
+ 	if err != nil {
+ 		return E.New("read TCP request")
+ 	}
+-	ctx := auth.ContextWithUser(s.ctx, s.authUser)
++	ctx := auth.ContextWithUser(s.ctx, user)
+ 	_ = s.handler.NewConnection(ctx, &serverConn{Stream: stream}, M.Metadata{
+ 		Source:      M.SocksaddrFromNet(s.quicConn.RemoteAddr()).Unwrap(),
+ 		Destination: M.ParseSocksaddr(destinationString).Unwrap(),
+@@ -373,7 +404,9 @@ func (s *serverSession[U]) closeWithError(err error) {
+ 	for _, udpConn := range udpConnMap {
+ 		udpConn.closeWithError(err)
+ 	}
+-	_ = s.quicConn.CloseWithError(0, "")
++	if s.quicConn != nil {
++		_ = s.quicConn.CloseWithError(0, "")
++	}
+ }
+ 
+ type serverConn struct {
+diff --git a/hysteria2/service_test.go b/hysteria2/service_test.go
+new file mode 100644
+index 0000000..4ccb37d
+--- /dev/null
++++ b/hysteria2/service_test.go
+@@ -0,0 +1,124 @@
++package hysteria2
++
++import (
++	"context"
++	"os"
++	"sync"
++	"sync/atomic"
++	"testing"
++
++	"github.com/metacubex/http"
++	"github.com/metacubex/quic-go"
++	"github.com/metacubex/sing-quic/hysteria2/internal/protocol"
++	"github.com/metacubex/sing/common/logger"
++)
++
++type testResponseWriter struct {
++	header http.Header
++	code   int
++}
++
++func (w *testResponseWriter) Header() http.Header         { return w.header }
++func (w *testResponseWriter) Write(p []byte) (int, error) { return len(p), nil }
++func (w *testResponseWriter) WriteHeader(statusCode int)  { w.code = statusCode }
++
++func TestServerSessionConcurrentAuthSingleInit(t *testing.T) {
++	var initCalls atomic.Int32
++	svc := &Service[string]{
++		ctx:                   context.Background(),
++		logger:                logger.NOP(),
++		udpDisabled:           true,
++		ignoreClientBandwidth: true,
++		userMap: map[string]string{
++			"pw-a": "user-a",
++			"pw-b": "user-b",
++		},
++		masqueradeHandler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			w.WriteHeader(http.StatusNotFound)
++		}),
++		setBBRCongestion: func(*quic.Conn) {
++			initCalls.Add(1)
++		},
++	}
++	sess := &serverSession[string]{
++		Service:    svc,
++		ctx:        context.Background(),
++		connDone:   make(chan struct{}),
++		udpConnMap: make(map[uint32]*udpPacketConn),
++	}
++
++	makeReq := func(auth string) *http.Request {
++		r, err := http.NewRequest(http.MethodPost, "https://"+protocol.URLHost+protocol.URLPath, nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		protocol.AuthRequestToHeader(r.Header, protocol.AuthRequest{Auth: auth})
++		return r
++	}
++
++	var wg sync.WaitGroup
++	start := make(chan struct{})
++	for _, pw := range []string{"pw-a", "pw-b", "pw-a", "pw-b"} {
++		pw := pw
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			<-start
++			w := &testResponseWriter{header: make(http.Header)}
++			sess.ServeHTTP(w, makeReq(pw))
++			if w.code != protocol.StatusAuthOK {
++				t.Errorf("expected status %d, got %d", protocol.StatusAuthOK, w.code)
++			}
++		}()
++	}
++	close(start)
++	wg.Wait()
++
++	if got := initCalls.Load(); got != 1 {
++		t.Fatalf("expected setBBRCongestion called exactly once, got %d", got)
++	}
++	sess.authMu.RLock()
++	authed, user := sess.authenticated, sess.authUser
++	sess.authMu.RUnlock()
++	if !authed || (user != "user-a" && user != "user-b") {
++		t.Fatalf("unexpected auth state: authed=%v user=%q", authed, user)
++	}
++}
++
++func TestServerSessionCloseUnblocksCtxWatcher(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	svc := &Service[string]{
++		ctx:                   ctx,
++		logger:                logger.NOP(),
++		udpDisabled:           true,
++		ignoreClientBandwidth: true,
++		userMap:               map[string]string{"pw-a": "user-a"},
++		masqueradeHandler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			w.WriteHeader(http.StatusNotFound)
++		}),
++	}
++	sess := &serverSession[string]{
++		Service:    svc,
++		ctx:        ctx,
++		connDone:   make(chan struct{}),
++		udpConnMap: make(map[uint32]*udpPacketConn),
++	}
++	r, err := http.NewRequest(http.MethodPost, "https://"+protocol.URLHost+protocol.URLPath, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	protocol.AuthRequestToHeader(r.Header, protocol.AuthRequest{Auth: "pw-a"})
++	w := &testResponseWriter{header: make(http.Header)}
++	sess.ServeHTTP(w, r)
++	if w.code != protocol.StatusAuthOK {
++		t.Fatalf("expected status %d, got %d", protocol.StatusAuthOK, w.code)
++	}
++	sess.closeWithError(os.ErrClosed)
++	sess.closeWithError(os.ErrClosed) // idempotent
++	select {
++	case <-sess.connDone:
++	default:
++		t.Fatal("expected connDone closed after closeWithError")
++	}
++}
