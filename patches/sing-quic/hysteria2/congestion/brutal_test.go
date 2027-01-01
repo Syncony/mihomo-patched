@@ -122,3 +122,43 @@ func TestBrutalAppLimitedDoesNotCollapseBWEst(t *testing.T) {
 		t.Fatalf("app-limited trickle collapsed pacingRate to %d", pr)
 	}
 }
+
+func TestBrutalAuditGuards(t *testing.T) {
+	rtt := &fakeRTTStats{min: 40 * time.Millisecond, latest: 40 * time.Millisecond, smoothed: 40 * time.Millisecond, mdev: 2 * time.Millisecond}
+	bs := NewBrutalSender(10_000_000, false, nil)
+	bs.SetRTTStatsProvider(rtt)
+	if bs.maxDatagramSize != congestion.InitialPacketSize {
+		t.Fatalf("expected InitialPacketSize %d, got %d", congestion.InitialPacketSize, bs.maxDatagramSize)
+	}
+	now := monotime.Now()
+	bs.OnPacketSent(now, 0, 10, 60, false)
+	if bs.lastSentPacket != -1 || bs.roundSentBytes != 0 {
+		t.Fatalf("ACK-only packet must not pollute lastSentPacket/roundSentBytes: last=%d bytes=%d", bs.lastSentPacket, bs.roundSentBytes)
+	}
+
+	bs.minRTT = 40 * time.Millisecond
+	bs.standingRTT = 400 * time.Millisecond
+	bs.prevStandingRTT = 380 * time.Millisecond
+	bs.bwEst = 500_000
+	bs.queuedRounds = maxQueuedRounds
+	bs.drainRounds = drainRefreshRounds
+	bs.lossAcked = 50
+	bs.lossLost = 50
+	bs.roundMinRTT = 400 * time.Millisecond
+	bs.OnPacketSent(now, 10000, 1, 1200, true)
+	bs.OnCongestionEventEx(10000, now.Add(50*time.Millisecond), []congestion.AckedPacketInfo{{PacketNumber: 1, BytesAcked: 1200}}, nil)
+	if bs.minRTT != 40*time.Millisecond {
+		t.Fatalf("bloated high-loss round must not rebase minRTT, got %v", bs.minRTT)
+	}
+
+	b2 := NewBrutalSender(10_000_000, false, nil)
+	b2.SetRTTStatsProvider(rtt)
+	t0 := monotime.Now()
+	b2.observeBurstPolicer(t0, 5_000_000, false, 0.01)
+	b2.observeBurstPolicer(t0.Add(400*time.Millisecond), 5_000_000, false, 0.01)
+	b2.observeBurstPolicer(t0.Add(600*time.Millisecond), 1_000_000, false, 0.30)
+	b2.observeBurstPolicer(t0.Add(800*time.Millisecond), 1_000_000, false, 0.30)
+	if b2.burstCapBps <= 0 || b2.pacingRate() >= 1_000_000 {
+		t.Fatalf("expected drop-tail burst policer cap <1MB/s, got cap=%f rate=%d", b2.burstCapBps, b2.pacingRate())
+	}
+}

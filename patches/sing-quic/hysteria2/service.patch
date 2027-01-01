@@ -1,5 +1,20 @@
+diff --git a/hysteria2/client.go b/hysteria2/client.go
+index 3bb79c4..8bf624d 100644
+--- a/hysteria2/client.go
++++ b/hysteria2/client.go
+@@ -89,7 +89,9 @@ func NewClient(options ClientOptions) (*Client, error) {
+ 	if options.QUICConfig != nil {
+ 		quicConfig = options.QUICConfig
+ 	}
+-	quicConfig.DisablePathMTUDiscovery = !(runtime.GOOS == "windows" || runtime.GOOS == "linux" || runtime.GOOS == "android" || runtime.GOOS == "darwin")
++	if !quicConfig.DisablePathMTUDiscovery {
++		quicConfig.DisablePathMTUDiscovery = !(runtime.GOOS == "windows" || runtime.GOOS == "linux" || runtime.GOOS == "android" || runtime.GOOS == "darwin")
++	}
+ 	quicConfig.EnableDatagrams = !options.UDPDisabled
+ 	if quicConfig.InitialStreamReceiveWindow == 0 {
+ 		quicConfig.InitialStreamReceiveWindow = DefaultStreamReceiveWindow
 diff --git a/hysteria2/service.go b/hysteria2/service.go
-index 162fb49..fcb7879 100644
+index 162fb49..f9e4bfe 100644
 --- a/hysteria2/service.go
 +++ b/hysteria2/service.go
 @@ -44,6 +44,7 @@ type ServiceOptions struct {
@@ -51,3 +66,55 @@ index 162fb49..fcb7879 100644
  		quicConn = NewGeckoConn(quicConn, []byte(s.geckoPassword), s.geckoMinPacketSize, s.geckoMaxPacketSize)
  	} else if s.salamanderPassword != "" {
  		quicConn = NewSalamanderConn(quicConn, []byte(s.salamanderPassword))
+@@ -253,6 +263,7 @@ type serverSession[U comparable] struct {
+ 	connAccess    sync.Mutex
+ 	connDone      chan struct{}
+ 	connErr       error
++	authMu        sync.RWMutex
+ 	authenticated bool
+ 	authUser      U
+ 	udpAccess     sync.RWMutex
+@@ -261,7 +272,10 @@ type serverSession[U comparable] struct {
+ 
+ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 	if r.Method == http.MethodPost && r.Host == protocol.URLHost && r.URL.Path == protocol.URLPath {
+-		if s.authenticated {
++		s.authMu.RLock()
++		authed := s.authenticated
++		s.authMu.RUnlock()
++		if authed {
+ 			protocol.AuthResponseToHeader(w.Header(), protocol.AuthResponse{
+ 				UDPEnabled: !s.udpDisabled,
+ 				Rx:         s.receiveBPS,
+@@ -276,8 +290,6 @@ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 			s.masqueradeHandler.ServeHTTP(w, r)
+ 			return
+ 		}
+-		s.authUser = user
+-		s.authenticated = true
+ 		var rxAuto bool
+ 		if s.receiveBPS > 0 && s.ignoreClientBandwidth && request.Rx == 0 {
+ 			s.logger.Debug("process connection from ", r.RemoteAddr, ": BBR disabled by server")
+@@ -295,6 +307,10 @@ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 			}
+ 			rxAuto = true
+ 		}
++		s.authMu.Lock()
++		s.authUser = user
++		s.authenticated = true
++		s.authMu.Unlock()
+ 		protocol.AuthResponseToHeader(w.Header(), protocol.AuthResponse{
+ 			UDPEnabled: !s.udpDisabled,
+ 			Rx:         s.receiveBPS,
+@@ -319,7 +335,10 @@ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ }
+ 
+ func (s *serverSession[U]) dispatchStream(frameType http3.FrameType, stream *quic.Stream, err error) (bool, error) {
+-	if !s.authenticated || err != nil {
++	s.authMu.RLock()
++	authed := s.authenticated
++	s.authMu.RUnlock()
++	if !authed || err != nil {
+ 		return false, nil
+ 	}
+ 	if frameType != protocol.FrameTypeTCPRequest {

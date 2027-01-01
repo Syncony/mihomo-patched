@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	initMaxDatagramSize = 1252
+	initMaxDatagramSize = congestion.InitialPacketSize
 
 	minSampleCount             = 50.0
 	minAckRate                 = 0.8
@@ -48,8 +48,20 @@ type BrutalSender struct {
 	minRTTAt            monotime.Time
 	roundMinRTT         time.Duration
 	standingRTT         time.Duration
+	prevStandingRTT     time.Duration
 	queuedRounds        int
 	drainRounds         int
+
+	// Drop-tail burst-bucket policer detector (no RTT inflation).
+	burstPeakBps     float64
+	burstStartAt     monotime.Time
+	burstPeakAt      monotime.Time
+	burstCliffStreak int
+	burstCliffSum    float64
+	burstCliffCnt    int
+	burstCapBps      float64
+	burstCapAt       monotime.Time
+	burstCleanRounds int
 
 	// Smoothed delivered bandwidth (bytes/sec)
 	bwEst            float64
@@ -90,6 +102,11 @@ func (b *BrutalSender) pacingRate() congestion.ByteCount {
 		effRate = b.bwEst
 	case b.queuedRounds == queueSuppressRounds && b.bwEst > 0 && b.bwEst*1.125 < effRate:
 		effRate = b.bwEst * 1.125
+	}
+	if b.burstCapBps > 0 {
+		if capRate := b.burstCapBps * 0.95; capRate < effRate {
+			effRate = capRate
+		}
 	}
 	if effRate < minBps {
 		effRate = minBps
@@ -139,6 +156,9 @@ func (b *BrutalSender) OnPacketSent(sentTime monotime.Time, bytesInFlight conges
 	packetNumber congestion.PacketNumber, bytes congestion.ByteCount, isRetransmittable bool,
 ) {
 	b.pacer.SentPacket(sentTime, bytes)
+	if !isRetransmittable {
+		return
+	}
 	if packetNumber > b.lastSentPacket {
 		b.lastSentPacket = packetNumber
 	}
@@ -200,13 +220,16 @@ func (b *BrutalSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, e
 			if b.minRTT > 0 && 4*b.minRTT > maxRoundDur {
 				maxRoundDur = 4 * b.minRTT
 			}
+			roundSample := 0.0
+			roundAppLimited := true
 			if !b.roundStartAt.IsZero() && b.roundAckedBytes > 0 {
 				dur := eventTime.Sub(b.roundStartAt)
 				if dur >= 10*time.Millisecond && dur <= maxRoundDur {
 					sample := float64(b.roundAckedBytes) / dur.Seconds()
-					appLimited := float64(b.roundSentBytes) < 0.75*float64(b.pacingRate())*dur.Seconds() &&
+					roundSample = sample
+					roundAppLimited = float64(b.roundSentBytes) < 0.75*float64(b.pacingRate())*dur.Seconds() &&
 						b.roundMaxInFlight < b.GetCongestionWindow()/2
-					if !appLimited {
+					if !roundAppLimited {
 						if b.bwEst <= 0 {
 							b.bwEst = sample
 						} else {
@@ -223,9 +246,15 @@ func (b *BrutalSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, e
 			b.roundStartAt = eventTime
 			b.currentRoundTripEnd = b.lastSentPacket
 			if b.roundMinRTT > 0 {
+				b.prevStandingRTT = b.standingRTT
 				b.standingRTT = b.roundMinRTT
 			}
 			b.roundMinRTT = 0
+			curLoss := 0.0
+			if total := b.lossAcked + b.lossLost; total >= 16 {
+				curLoss = b.lossLost / total
+			}
+			b.observeBurstPolicer(eventTime, roundSample, roundAppLimited, curLoss)
 			if b.isQueueBuilding() {
 				if b.queuedRounds >= queueCapRounds {
 					b.drainRounds++
@@ -233,7 +262,10 @@ func (b *BrutalSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, e
 				if b.queuedRounds < maxQueuedRounds {
 					b.queuedRounds++
 				}
-				if b.drainRounds >= drainRefreshRounds && b.standingRTT > 0 {
+				stableForRebase := curLoss < 0.08 && b.standingRTT > 0 &&
+					b.standingRTT <= 4*b.minRTT+200*time.Millisecond &&
+					(b.prevStandingRTT <= 0 || b.standingRTT <= (b.prevStandingRTT*115)/100)
+				if b.drainRounds >= drainRefreshRounds && stableForRebase {
 					b.minRTT = b.standingRTT
 					b.minRTTAt = eventTime
 					b.queuedRounds = 0
@@ -261,6 +293,81 @@ func (b *BrutalSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, e
 	b.lossLost += float64(len(lostPackets))
 
 	b.updateAckRate(int64(time.Duration(eventTime) / time.Second))
+}
+
+func (b *BrutalSender) observeBurstPolicer(now monotime.Time, sample float64, appLimited bool, loss float64) {
+	if b.burstCapBps > 0 {
+		if now.Sub(b.burstCapAt) > 60*time.Second || (loss < 0.05 && sample > b.burstCapBps*1.25) {
+			b.burstCleanRounds++
+			if b.burstCleanRounds >= 2 || now.Sub(b.burstCapAt) > 60*time.Second {
+				b.burstCapBps = 0
+				b.burstCleanRounds = 0
+			}
+		} else {
+			b.burstCleanRounds = 0
+		}
+	}
+	if loss < 0.15 && !appLimited && sample >= minBps {
+		if b.burstStartAt.IsZero() {
+			b.burstStartAt = now
+			b.burstPeakBps = sample
+			b.burstPeakAt = now
+			b.burstCliffStreak = 0
+			b.burstCliffSum = 0
+			b.burstCliffCnt = 0
+			return
+		}
+		if now.Sub(b.burstStartAt) > 4*time.Second && b.burstCliffStreak == 0 {
+			b.burstStartAt = 0
+			b.burstPeakBps = 0
+			return
+		}
+		if sample > b.burstPeakBps {
+			b.burstPeakBps = sample
+			b.burstPeakAt = now
+		}
+		b.burstCliffStreak = 0
+		b.burstCliffSum = 0
+		b.burstCliffCnt = 0
+		return
+	}
+	if b.burstStartAt.IsZero() || b.burstPeakBps < minBps*2.0 {
+		return
+	}
+	inWin := now.Sub(b.burstStartAt) >= 250*time.Millisecond && now.Sub(b.burstPeakAt) <= 3500*time.Millisecond
+	if !inWin {
+		if now.Sub(b.burstPeakAt) > 3500*time.Millisecond {
+			b.burstStartAt = 0
+			b.burstPeakBps = 0
+			b.burstCliffStreak = 0
+			b.burstCliffSum = 0
+			b.burstCliffCnt = 0
+		}
+		return
+	}
+	if loss > 0.15 && sample > 0 && sample <= b.burstPeakBps/2.0 {
+		b.burstCliffStreak++
+		steady := sample
+		if steady < minBps {
+			steady = minBps
+		}
+		b.burstCliffSum += steady
+		b.burstCliffCnt++
+		if b.burstCliffStreak >= 2 {
+			capBps := b.burstCliffSum / float64(b.burstCliffCnt)
+			if steady >= minBps && steady < capBps {
+				capBps = steady
+			}
+			b.burstCapBps = capBps
+			b.burstCapAt = now
+			b.burstCleanRounds = 0
+			b.burstStartAt = 0
+			b.burstPeakBps = 0
+			b.burstCliffStreak = 0
+			b.burstCliffSum = 0
+			b.burstCliffCnt = 0
+		}
+	}
 }
 
 func (b *BrutalSender) SetMaxDatagramSize(size congestion.ByteCount) {
